@@ -39,10 +39,12 @@ export default tseslint.config(
     },
   },
   {
-    files: ['test/**/*.ts'],
+    files: ['test/**/*.ts', 'examples/**/*.ts'],
     rules: {
-      // Tests are allowed to reach across boundaries to set up fixtures
-      // (e.g. a mock-peer harness used by multiple service test suites).
+      // Tests and example scripts are consumers of the public API, not
+      // part of it — they're allowed to reach across the core/service
+      // boundary (e.g. a mock-peer harness shared by several service test
+      // suites, or an example that imports both core and a service).
       'boundaries/element-types': 'off',
     },
   },
