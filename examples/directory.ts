@@ -48,6 +48,13 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId): Promise<
       console.error(`  Directory connection error (${peer.deviceName} - ${peer.softwareName}):`, error.message);
     });
 
+    directory.on('request', (deviceId) => {
+      console.log(`  Peer requested our service list (deviceId: ${deviceId.toUuid()})`);
+    });
+    directory.on('timeAlive', (ping) => {
+      console.log(`  TimeAlive ping from ${ping.subjectId.toUuid()} (value ${ping.value.toString('hex')}), replied`);
+    });
+
     await new Promise((resolve) => setTimeout(resolve, 2000));
     console.log(`  (${directory.services.size} service(s) total, closing)`);
     directory.close();

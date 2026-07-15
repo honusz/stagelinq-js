@@ -62,7 +62,7 @@
   "license": "MIT",
   "devDependencies": {
     "@eslint/js": "^9.15.0",
-    "@types/node": "^22.10.0",
+    "@types/node": "^22.20.1",
     "eslint": "^9.15.0",
     "eslint-plugin-boundaries": "^5.0.1",
     "tsx": "^4.19.2",

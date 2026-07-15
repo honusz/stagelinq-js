@@ -6,6 +6,7 @@ import {
   decodeDirectoryMessage,
   encodeDirectoryRequest,
   encodeServiceAnnouncement,
+  encodeTimeAlivePing,
 } from '../../src/core/directory.js';
 import { FrameStream } from '../../src/core/frame-stream.js';
 
@@ -75,6 +76,65 @@ describe('encodeDirectoryRequest / encodeServiceAnnouncement round-trip', () => 
     const announcement = { deviceId: DeviceId.random(), serviceName: 'StateMap', port: 12345 };
     const reader = new ByteReader(encodeServiceAnnouncement(announcement));
     expect(decodeDirectoryMessage(reader)).toEqual({ kind: 'announcement', announcement });
+  });
+});
+
+// Captured on a Directory connection between a host (.10) and three
+// peers: two SC6000s and an X1800 mixer, showing the TimeAlive keepalive
+// (message type 0x01) multiplexed onto the same connection.
+describe('decodeDirectoryMessage against captured TimeAlive traffic', () => {
+  const ZERO_ID = DeviceId.fromBuffer(Buffer.alloc(16));
+
+  it('decodes an unsolicited hello (sender id all-zero, value all-zero)', () => {
+    const hex = '00000001ffffffff91064a1c9bba88b4be19a3d1000000000000000000000000000000000000000000000000';
+    const message = decodeDirectoryMessage(new ByteReader(Buffer.from(hex, 'hex')));
+    expect(message).toEqual({
+      kind: 'timeAlive',
+      ping: {
+        subjectId: DeviceId.fromUuid('ffffffff-9106-4a1c-9bba-88b4be19a3d1'),
+        senderId: ZERO_ID,
+        value: Buffer.alloc(8),
+      },
+    });
+  });
+
+  it('decodes a reply (subject echoed, sender is the replier, value all-zero)', () => {
+    const hex = '00000001ffffffff91064a1c9bba88b4be19a3d13d3dbbdd0c9e496c9fced2518ed2412a0000000000000000';
+    const message = decodeDirectoryMessage(new ByteReader(Buffer.from(hex, 'hex')));
+    expect(message).toEqual({
+      kind: 'timeAlive',
+      ping: {
+        subjectId: DeviceId.fromUuid('ffffffff-9106-4a1c-9bba-88b4be19a3d1'),
+        senderId: DeviceId.fromUuid('3d3dbbdd-0c9e-496c-9fce-d2518ed2412a'),
+        value: Buffer.alloc(8),
+      },
+    });
+  });
+
+  it('decodes the mixer\'s periodic ping carrying a non-zero value', () => {
+    const hex = '000000010000000000000000800000059501ab6f00000000000000000000000000000000fba4600800000000';
+    const message = decodeDirectoryMessage(new ByteReader(Buffer.from(hex, 'hex')));
+    expect(message).toEqual({
+      kind: 'timeAlive',
+      ping: {
+        subjectId: DeviceId.fromUuid('00000000-0000-0000-8000-00059501ab6f'),
+        senderId: ZERO_ID,
+        value: Buffer.from('fba4600800000000', 'hex'),
+      },
+    });
+  });
+});
+
+describe('encodeTimeAlivePing', () => {
+  it('round-trips a ping', () => {
+    const ping = { subjectId: DeviceId.random(), senderId: DeviceId.random(), value: Buffer.alloc(8, 0x42) };
+    const reader = new ByteReader(encodeTimeAlivePing(ping));
+    expect(decodeDirectoryMessage(reader)).toEqual({ kind: 'timeAlive', ping });
+  });
+
+  it('rejects a value that is not exactly 8 bytes', () => {
+    const ping = { subjectId: DeviceId.random(), senderId: DeviceId.random(), value: Buffer.alloc(4) };
+    expect(() => encodeTimeAlivePing(ping)).toThrow(RangeError);
   });
 });
 

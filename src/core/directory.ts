@@ -19,10 +19,31 @@ export interface DirectoryServiceAnnouncement {
   port: number;
 }
 
-/** A Directory frame as decoded off the wire — either half of the exchange. */
+/**
+ * A keepalive multiplexed onto an open Directory connection (not a
+ * separate service — see {@link MessageType.TimeAlive}).
+ *
+ * `subjectId` is the device this message is "about": on an unsolicited
+ * ping it's the sender introducing itself (and `senderId` is the
+ * all-zero id, since the sender doesn't know who it's talking to yet);
+ * on a reply it's the *peer's* id echoed back, with `senderId` set to
+ * the replier's own id. `value` is kept as raw bytes rather than
+ * interpreted as a specific number — real traffic suggests it may be a
+ * little-endian counter (endianness inconsistent with the rest of this
+ * protocol, which is why it isn't decoded as one), but a reply with it
+ * zeroed has been sufficient in practice.
+ */
+export interface TimeAlivePing {
+  subjectId: DeviceId;
+  senderId: DeviceId;
+  value: Buffer;
+}
+
+/** A Directory frame as decoded off the wire. */
 export type DirectoryMessage =
   | { kind: 'request'; deviceId: DeviceId }
-  | { kind: 'announcement'; announcement: DirectoryServiceAnnouncement };
+  | { kind: 'announcement'; announcement: DirectoryServiceAnnouncement }
+  | { kind: 'timeAlive'; ping: TimeAlivePing };
 
 /** The opening frame a Directory client sends to request a peer's service list. */
 export function encodeDirectoryRequest(deviceId: DeviceId): Buffer {
@@ -36,6 +57,19 @@ export function encodeServiceAnnouncement(announcement: DirectoryServiceAnnounce
     .writeBytes(announcement.deviceId.toBuffer())
     .writeNetworkString(announcement.serviceName)
     .writeUInt16(announcement.port)
+    .toBuffer();
+}
+
+/** A TimeAlive ping or reply. `value` must be exactly 8 bytes. */
+export function encodeTimeAlivePing(ping: TimeAlivePing): Buffer {
+  if (ping.value.length !== 8) {
+    throw new RangeError(`TimeAlive value must be exactly 8 bytes, got ${ping.value.length}`);
+  }
+  return new ByteWriter()
+    .writeUInt32(MessageType.TimeAlive)
+    .writeBytes(ping.subjectId.toBuffer())
+    .writeBytes(ping.senderId.toBuffer())
+    .writeBytes(ping.value)
     .toBuffer();
 }
 
@@ -70,6 +104,11 @@ export function decodeDirectoryMessage(reader: ByteReader): DirectoryMessage {
       const serviceName = reader.readNetworkString();
       const port = reader.readUInt16();
       return { kind: 'announcement', announcement: { deviceId, serviceName, port } };
+    }
+    case MessageType.TimeAlive: {
+      const senderId = DeviceId.fromBuffer(reader.readBytes(16));
+      const value = reader.readBytes(8);
+      return { kind: 'timeAlive', ping: { subjectId: deviceId, senderId, value } };
     }
     default:
       throw new UnknownDirectoryMessageError(messageType);

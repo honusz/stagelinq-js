@@ -20,6 +20,15 @@ export const MessageType = {
   ServicesRequest: 0x00000002,
   /** Announces a single service, in a services response or a subscribe. */
   ServiceAnnouncement: 0x00000000,
+  /**
+   * A fixed-size keepalive multiplexed onto an open Directory connection —
+   * not a separate service. Carries a device id introducing/echoing a
+   * peer plus an 8-byte value of uncertain meaning (possibly an uptime or
+   * tick counter); a reply with that value zeroed appears sufficient to
+   * keep the connection alive (observed: the mixer closes the connection
+   * without one).
+   */
+  TimeAlive: 0x00000001,
 } as const;
 
 export type MessageType = (typeof MessageType)[keyof typeof MessageType];

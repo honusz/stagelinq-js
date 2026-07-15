@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { DirectoryConnection, DirectoryServer } from '../../src/core/directory-connection.js';
 import { DeviceId } from '../../src/core/device-id.js';
+import { decodeDirectoryMessage, encodeTimeAlivePing, type DirectoryMessage, type TimeAlivePing } from '../../src/core/directory.js';
+import { FrameConnection } from '../../src/core/frame-connection.js';
 
 function waitForEvent<T>(
   emitter: { once(event: string, listener: (arg: T) => void): unknown },
@@ -94,6 +96,41 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(closed).toBe(false);
+  });
+
+  it('auto-replies to a TimeAlive ping with the value zeroed and its own id as sender', async () => {
+    const serverDeviceId = DeviceId.random();
+    const server = new DirectoryServer(serverDeviceId, () => []);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const raw = await FrameConnection.connect('127.0.0.1', port, decodeDirectoryMessage);
+    const accepted = await acceptedPromise;
+    connections.push(accepted);
+
+    const pingerId = DeviceId.random();
+    const zeroId = DeviceId.fromBuffer(Buffer.alloc(16));
+    raw.send(
+      encodeTimeAlivePing({ subjectId: pingerId, senderId: zeroId, value: Buffer.alloc(8, 0x01) }),
+    );
+
+    const [observed, reply] = await Promise.all([
+      waitForEvent<TimeAlivePing>(accepted, 'timeAlive'),
+      waitForEvent<DirectoryMessage>(raw, 'frame'),
+    ]);
+
+    expect(observed.subjectId.equals(pingerId)).toBe(true);
+    expect(observed.value).toEqual(Buffer.alloc(8, 0x01));
+
+    expect(reply.kind).toBe('timeAlive');
+    if (reply.kind === 'timeAlive') {
+      expect(reply.ping.subjectId.equals(pingerId)).toBe(true); // echoed back
+      expect(reply.ping.senderId.equals(serverDeviceId)).toBe(true); // replier's own id
+      expect(reply.ping.value).toEqual(Buffer.alloc(8)); // zeroed
+    }
+
+    raw.destroy();
   });
 
   it('handles multiple independent client connections to one server', async () => {
