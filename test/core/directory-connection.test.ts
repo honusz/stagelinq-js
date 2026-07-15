@@ -111,26 +111,57 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
 
     const pingerId = DeviceId.random();
     const zeroId = DeviceId.fromBuffer(Buffer.alloc(16));
-    raw.send(
-      encodeTimeAlivePing({ subjectId: pingerId, senderId: zeroId, value: Buffer.alloc(8, 0x01) }),
-    );
 
-    const [observed, reply] = await Promise.all([
-      waitForEvent<TimeAlivePing>(accepted, 'timeAlive'),
-      waitForEvent<DirectoryMessage>(raw, 'frame'),
-    ]);
+    // The server's accepted connection also auto-sends its own
+    // ServicesRequest as soon as it's constructed (see class doc: no
+    // client/server split), so `raw` may see that frame too — find the
+    // timeAlive reply specifically rather than assuming it's the first
+    // (or only) frame received.
+    const replyPromise = new Promise<Extract<DirectoryMessage, { kind: 'timeAlive' }>>((resolve) => {
+      raw.on('frame', (message) => {
+        if (message.kind === 'timeAlive') resolve(message);
+      });
+    });
+
+    const observedPromise = waitForEvent<TimeAlivePing>(accepted, 'timeAlive');
+    raw.send(encodeTimeAlivePing({ subjectId: pingerId, senderId: zeroId, value: Buffer.alloc(8, 0x01) }));
+
+    const [observed, reply] = await Promise.all([observedPromise, replyPromise]);
 
     expect(observed.subjectId.equals(pingerId)).toBe(true);
     expect(observed.value).toEqual(Buffer.alloc(8, 0x01));
 
-    expect(reply.kind).toBe('timeAlive');
-    if (reply.kind === 'timeAlive') {
-      expect(reply.ping.subjectId.equals(pingerId)).toBe(true); // echoed back
-      expect(reply.ping.senderId.equals(serverDeviceId)).toBe(true); // replier's own id
-      expect(reply.ping.value).toEqual(Buffer.alloc(8)); // zeroed
-    }
+    expect(reply.ping.subjectId.equals(pingerId)).toBe(true); // echoed back
+    expect(reply.ping.senderId.equals(serverDeviceId)).toBe(true); // replier's own id
+    expect(reply.ping.value).toEqual(Buffer.alloc(8)); // zeroed
 
     raw.destroy();
+  });
+
+  it('behaves identically regardless of which side dialed — both sides learn the other\'s services', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+
+    const server = new DirectoryServer(serverDeviceId, () => [{ serviceName: 'FileTransfer', port: 999 }]);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, () => [
+      { serviceName: 'BeatInfo', port: 111 },
+    ]);
+    connections.push(client);
+    const accepted = await acceptedPromise;
+    connections.push(accepted);
+
+    // Neither side had to call requestServices()/announceServices()
+    // manually, and the server's side learns the client's services the
+    // same way the client learns the server's — no special-casing either
+    // direction.
+    await Promise.all([waitForEvent<void>(client, 'service'), waitForEvent<void>(accepted, 'service')]);
+
+    expect(client.services.get('FileTransfer')?.port).toBe(999);
+    expect(accepted.services.get('BeatInfo')?.port).toBe(111);
   });
 
   it('handles multiple independent client connections to one server', async () => {

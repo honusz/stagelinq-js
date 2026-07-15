@@ -13,52 +13,59 @@ import { TypedEventEmitter, type EventMap } from './typed-emitter.js';
 
 const ZERO_TIME_ALIVE_VALUE = Buffer.alloc(8);
 
+export type DirectoryServices = readonly Omit<DirectoryServiceAnnouncement, 'deviceId'>[];
+
 interface DirectoryConnectionEvents extends EventMap {
   /** Fired once per announced service, as each one arrives. */
   service: [DirectoryServiceAnnouncement];
-  /** Fired when the peer asks us for our own service list (accept side). */
+  /** Fired when the peer asks us for our own service list — after it's already been auto-replied to. */
   request: [DeviceId];
-  /**
-   * Fired whenever a TimeAlive keepalive is received, after it's already
-   * been auto-replied to (see class doc) — purely for visibility.
-   */
+  /** Fired after a TimeAlive keepalive has already been auto-replied to — purely for visibility. */
   timeAlive: [TimeAlivePing];
   close: [];
   error: [Error];
 }
 
 /**
- * One live Directory exchange with a peer.
- *
- * Directory connections stay open indefinitely after the initial
- * exchange — we now know why: they also carry periodic TimeAlive
- * keepalives (message type 0x01), multiplexed onto the same connection
- * rather than a separate service. This class auto-replies to every one it
- * receives (peer's id echoed back, our id as sender, value zeroed) since
- * that's been sufficient to keep a connection alive in practice (the
- * mixer in particular closes the connection without one); `timeAlive` is
- * still emitted afterward in case a consumer wants to observe them. The
- * exact meaning of the 8-byte value remains unconfirmed — see
- * {@link TimeAlivePing}.
+ * One live Directory exchange with a peer — the single place all of
+ * Directory's protocol behavior lives, regardless of whether the
+ * underlying connection was dialed out or accepted. There is no
+ * client/server split in here: on construction this always asks the peer
+ * for its service list, and it always stands ready to answer if the peer
+ * asks back, replying with whatever `getServices` currently returns. Same
+ * treatment as TimeAlive keepalives already got — nothing outside this
+ * class has to know or care which side initiated the TCP connection.
+ * `FrameConnection.connect`/`FrameServer` (dial vs accept) stay
+ * transport-only; this is the template for how every other service
+ * (StateMap, FileTransfer, BeatInfo, ...) should be structured too.
  *
  * `services` reflects everything announced so far; listen for `service`
  * to react as they arrive instead of assuming a fixed count or waiting
- * for the connection to close.
+ * for the connection to close (Directory connections stay open
+ * indefinitely — see `timeAlive`).
  */
 export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEvents> {
   private readonly connection: FrameConnection<DirectoryMessage>;
   private readonly ourDeviceId: DeviceId;
+  private readonly getServices: () => DirectoryServices;
   private readonly announced = new Map<string, DirectoryServiceAnnouncement>();
 
-  constructor(connection: FrameConnection<DirectoryMessage>, ourDeviceId: DeviceId) {
+  constructor(
+    connection: FrameConnection<DirectoryMessage>,
+    ourDeviceId: DeviceId,
+    getServices: () => DirectoryServices = () => [],
+  ) {
     super();
     this.connection = connection;
     this.ourDeviceId = ourDeviceId;
+    this.getServices = getServices;
+
     this.connection.on('frame', (message) => {
       if (message.kind === 'announcement') {
         this.announced.set(message.announcement.serviceName, message.announcement);
         this.emit('service', message.announcement);
       } else if (message.kind === 'request') {
+        this.announceServices(this.getServices());
         this.emit('request', message.deviceId);
       } else {
         this.connection.send(
@@ -73,6 +80,8 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     });
     this.connection.on('close', () => this.emit('close'));
     this.connection.on('error', (error) => this.emit('error', error));
+
+    this.requestServices();
   }
 
   /** Everything announced on this connection so far, keyed by service name. */
@@ -84,13 +93,13 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     return this.connection.remoteAddress;
   }
 
-  /** Asks the peer for its service list. */
+  /** Asks the peer for its service list. Called automatically on construction; safe to call again. */
   requestServices(): void {
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
   }
 
-  /** Replies to a peer's request with our own service list. */
-  announceServices(services: readonly Omit<DirectoryServiceAnnouncement, 'deviceId'>[]): void {
+  /** Sends our own service list. Called automatically in reply to a peer's request; safe to call unprompted. */
+  announceServices(services: DirectoryServices): void {
     // Same wire shape as a request (type 0x02 + our id) — real captures
     // show a responder prefixing its announcements with exactly this.
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
@@ -103,12 +112,15 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     this.connection.close();
   }
 
-  /** Dials out to a peer's Directory port and requests its service list. */
-  static async connect(host: string, port: number, ourDeviceId: DeviceId): Promise<DirectoryConnection> {
+  /** Dials out to a peer's Directory port and wraps the connection. */
+  static async connect(
+    host: string,
+    port: number,
+    ourDeviceId: DeviceId,
+    getServices?: () => DirectoryServices,
+  ): Promise<DirectoryConnection> {
     const raw = await FrameConnection.connect(host, port, decodeDirectoryMessage);
-    const connection = new DirectoryConnection(raw, ourDeviceId);
-    // connection.requestServices();
-    return connection;
+    return new DirectoryConnection(raw, ourDeviceId, getServices);
   }
 }
 
@@ -118,24 +130,23 @@ interface DirectoryServerEvents extends EventMap {
 }
 
 /**
- * Accepts incoming Directory connections and replies with our own service
- * list — the responder half needed for peers that always expect to be the
- * one dialing out (e.g. the X1800, or software that deliberately uses a
- * near-zero DeviceId to win every initiator negotiation).
+ * Accepts incoming Directory connections and wraps each one — the
+ * responder half needed for peers that always expect to be the one
+ * dialing out (e.g. the X1800, or software that deliberately uses a
+ * near-zero DeviceId to win every initiator negotiation). Purely
+ * transport: all Directory behavior lives in {@link DirectoryConnection}.
  */
 export class DirectoryServer extends TypedEventEmitter<DirectoryServerEvents> {
   private readonly server: FrameServer<DirectoryMessage>;
 
   constructor(
     private readonly ourDeviceId: DeviceId,
-    private readonly getServices: () => readonly Omit<DirectoryServiceAnnouncement, 'deviceId'>[],
+    private readonly getServices: () => DirectoryServices,
   ) {
     super();
     this.server = new FrameServer<DirectoryMessage>(decodeDirectoryMessage);
     this.server.on('connection', (raw) => {
-      const connection = new DirectoryConnection(raw, this.ourDeviceId);
-      connection.on('request', () => connection.announceServices(this.getServices()));
-      this.emit('connection', connection);
+      this.emit('connection', new DirectoryConnection(raw, this.ourDeviceId, this.getServices));
     });
     this.server.on('error', (error) => this.emit('error', error));
   }
