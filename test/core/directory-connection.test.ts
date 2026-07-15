@@ -1,0 +1,113 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { DirectoryConnection, DirectoryServer } from '../../src/core/directory-connection.js';
+import { DeviceId } from '../../src/core/device-id.js';
+
+function waitForEvent<T>(
+  emitter: { once(event: string, listener: (arg: T) => void): unknown },
+  event: string,
+): Promise<T> {
+  return new Promise((resolve) => emitter.once(event, resolve));
+}
+
+describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () => {
+  const servers: DirectoryServer[] = [];
+  const connections: DirectoryConnection[] = [];
+
+  afterEach(async () => {
+    for (const connection of connections) connection.close();
+    connections.length = 0;
+    await Promise.all(servers.map((server) => server.close()));
+    servers.length = 0;
+  });
+
+  it('lets a client learn a server\'s full service list', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const ourServices = [
+      { serviceName: 'StateMap', port: 11111 },
+      { serviceName: 'FileTransfer', port: 22222 },
+      { serviceName: 'BeatInfo', port: 33333 },
+    ];
+
+    const server = new DirectoryServer(serverDeviceId, () => ourServices);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId);
+    connections.push(client);
+    const accepted = await acceptedPromise;
+    connections.push(accepted);
+
+    // Wait until the client has heard about all three services.
+    await new Promise<void>((resolve) => {
+      if (client.services.size >= ourServices.length) {
+        resolve();
+        return;
+      }
+      client.on('service', () => {
+        if (client.services.size >= ourServices.length) resolve();
+      });
+    });
+
+    expect(client.services.size).toBe(3);
+    const stateMap = client.services.get('StateMap');
+    expect(stateMap?.port).toBe(11111);
+    expect(stateMap?.deviceId.equals(serverDeviceId)).toBe(true);
+    expect(client.services.get('FileTransfer')?.port).toBe(22222);
+    expect(client.services.get('BeatInfo')?.port).toBe(33333);
+  });
+
+  it('lets the server side learn the requesting client\'s device id', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+
+    const server = new DirectoryServer(serverDeviceId, () => []);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId);
+    connections.push(client);
+    const accepted = await acceptedPromise;
+    connections.push(accepted);
+
+    const requestingId = await waitForEvent<DeviceId>(accepted, 'request');
+    expect(requestingId.equals(clientDeviceId)).toBe(true);
+  });
+
+  it('does not close the connection after the initial exchange', async () => {
+    const server = new DirectoryServer(DeviceId.random(), () => [{ serviceName: 'StateMap', port: 1 }]);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, DeviceId.random());
+    connections.push(client);
+    connections.push(await acceptedPromise);
+
+    await waitForEvent<void>(client, 'service');
+
+    let closed = false;
+    client.on('close', () => {
+      closed = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(closed).toBe(false);
+  });
+
+  it('handles multiple independent client connections to one server', async () => {
+    const server = new DirectoryServer(DeviceId.random(), () => [{ serviceName: 'StateMap', port: 1 }]);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const clientA = await DirectoryConnection.connect('127.0.0.1', port, DeviceId.random());
+    const clientB = await DirectoryConnection.connect('127.0.0.1', port, DeviceId.random());
+    connections.push(clientA, clientB);
+
+    await Promise.all([waitForEvent<void>(clientA, 'service'), waitForEvent<void>(clientB, 'service')]);
+
+    expect(clientA.services.get('StateMap')?.port).toBe(1);
+    expect(clientB.services.get('StateMap')?.port).toBe(1);
+  });
+});

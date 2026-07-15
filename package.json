@@ -49,7 +49,8 @@
     "test:coverage": "vitest run --coverage",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.examples.json",
-    "example:discover": "tsx examples/discover.ts"
+    "example:discover": "tsx examples/discover.ts",
+    "example:directory": "tsx examples/directory.ts"
   },
   "keywords": [
     "stagelinq",

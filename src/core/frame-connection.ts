@@ -1,0 +1,124 @@
+import net from 'node:net';
+import { FrameStream, type FrameDecoder } from './frame-stream.js';
+import { TypedEventEmitter, type EventMap } from './typed-emitter.js';
+
+interface FrameConnectionEvents<T> extends EventMap {
+  frame: [T];
+  close: [];
+  error: [Error];
+}
+
+/**
+ * Pairs a raw TCP socket with a {@link FrameStream}, so every TCP-based
+ * service (Directory, StateMap, FileTransfer, BeatInfo, ...) gets the same
+ * "write encoded frames out, receive decoded frames in, don't worry about
+ * partial or coalesced reads" behavior over its own connection — whether
+ * that connection was dialed out or accepted. A decode error (a real
+ * protocol violation, not just an incomplete read — see {@link FrameStream})
+ * emits `error` and tears the connection down rather than leaving it in an
+ * unrecoverable, desynced state.
+ */
+export class FrameConnection<T> extends TypedEventEmitter<FrameConnectionEvents<T>> {
+  private readonly socket: net.Socket;
+  private readonly stream: FrameStream<T>;
+
+  constructor(socket: net.Socket, decode: FrameDecoder<T>) {
+    super();
+    this.socket = socket;
+    this.stream = new FrameStream(decode);
+
+    this.socket.on('data', (chunk: Buffer) => {
+      let frames: T[];
+      try {
+        frames = this.stream.push(chunk);
+      } catch (error) {
+        this.emit('error', error instanceof Error ? error : new Error(String(error)));
+        this.socket.destroy();
+        return;
+      }
+      for (const frame of frames) this.emit('frame', frame);
+    });
+    this.socket.on('close', () => this.emit('close'));
+    this.socket.on('error', (error) => this.emit('error', error));
+  }
+
+  get remoteAddress(): string | undefined {
+    return this.socket.remoteAddress;
+  }
+
+  get remotePort(): number | undefined {
+    return this.socket.remotePort;
+  }
+
+  send(buffer: Buffer): void {
+    this.socket.write(buffer);
+  }
+
+  /** Closes gracefully once any pending writes have flushed. */
+  close(): void {
+    this.socket.end();
+  }
+
+  /** Closes immediately, discarding any pending data. */
+  destroy(): void {
+    this.socket.destroy();
+  }
+
+  /** Dials out to a remote peer and wraps the resulting socket. */
+  static async connect<T>(host: string, port: number, decode: FrameDecoder<T>): Promise<FrameConnection<T>> {
+    const socket = new net.Socket();
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => reject(error);
+      socket.once('error', onError);
+      socket.connect(port, host, () => {
+        socket.removeListener('error', onError);
+        resolve();
+      });
+    });
+    return new FrameConnection(socket, decode);
+  }
+}
+
+interface FrameServerEvents<T> extends EventMap {
+  connection: [FrameConnection<T>];
+  error: [Error];
+}
+
+/** Accepts incoming TCP connections and wraps each as a {@link FrameConnection}. */
+export class FrameServer<T> extends TypedEventEmitter<FrameServerEvents<T>> {
+  private readonly server: net.Server;
+
+  constructor(private readonly decode: FrameDecoder<T>) {
+    super();
+    this.server = net.createServer((socket) => {
+      this.emit('connection', new FrameConnection(socket, this.decode));
+    });
+    this.server.on('error', (error) => this.emit('error', error));
+  }
+
+  /** Starts listening and resolves with the bound port (pass 0 for an OS-assigned ephemeral port). */
+  async listen(port = 0): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => reject(error);
+      this.server.once('error', onError);
+      this.server.listen(port, () => {
+        this.server.removeListener('error', onError);
+        resolve();
+      });
+    });
+    const address = this.server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('FrameServer: server has no bound TCP address after listen()');
+    }
+    return address.port;
+  }
+
+  close(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.server.close((error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+  }
+}
