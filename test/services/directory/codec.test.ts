@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { ByteReader } from '../../src/core/codec.js';
-import { DeviceId } from '../../src/core/device-id.js';
+import { ByteReader } from '../../../src/core/codec.js';
+import { DeviceId } from '../../../src/core/device-id.js';
 import {
   UnknownDirectoryMessageError,
   decodeDirectoryMessage,
   encodeDirectoryRequest,
   encodeServiceAnnouncement,
   encodeTimeAlivePing,
-} from '../../src/core/directory.js';
-import { FrameStream } from '../../src/core/frame-stream.js';
+} from '../../../src/services/directory/codec.js';
+import { FrameStream } from '../../../src/core/frame-stream.js';
 
 // A real Directory response captured from an SC6000, containing the
 // request-ack header followed by six coalesced ServiceAnnouncement

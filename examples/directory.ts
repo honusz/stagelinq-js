@@ -15,13 +15,8 @@
  * id it hasn't heard us announce yet, which would show up as an
  * ECONNRESET independent of anything about the id itself.
  */
-import {
-  DeviceId,
-  DirectoryConnection,
-  Discovery,
-  loadConfig,
-  type DiscoveryPeer,
-} from '../src/core/index.js';
+import { DeviceId, Discovery, loadConfig, type DiscoveryPeer } from '../src/core/index.js';
+import { DirectoryConnection } from '../src/services/directory/index.js';
 
 async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId): Promise<void> {
   console.log(

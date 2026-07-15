@@ -1,22 +1,21 @@
-import { ByteReader, ByteWriter } from './codec.js';
-import { MessageType } from './constants.js';
-import { DeviceId } from './device-id.js';
+import { ByteReader, ByteWriter } from '../../core/codec.js';
+import { MessageType } from '../../core/constants.js';
+import { DeviceId } from '../../core/device-id.js';
+import type { RegisteredService } from '../../core/service-registry.js';
 
 /**
  * Directory is the service every StageLinq connection bootstraps through:
  * the port advertised in a Discovery frame is Directory's port, and
  * Directory's whole job is answering "what else do you offer" with a
  * `ServiceAnnouncement` per available service (StateMap, FileTransfer,
- * BeatInfo, ...). It lives in `core` rather than `src/services/` because,
- * unlike those, it isn't optional: core's connection/role-negotiation
- * logic depends on it to bootstrap any connection at all.
+ * BeatInfo, ...). Structurally it's a service like any other — it just
+ * happens to be the one every connection bootstraps through — so it lives
+ * under `src/services/directory/` rather than `core`, same as the rest.
  */
 
-/** One entry in a Directory service list. */
-export interface DirectoryServiceAnnouncement {
+/** One entry in a Directory service list: a {@link RegisteredService} attributed to whoever announced it. */
+export interface DirectoryServiceAnnouncement extends RegisteredService {
   deviceId: DeviceId;
-  serviceName: string;
-  port: number;
 }
 
 /**

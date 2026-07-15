@@ -1,14 +1,26 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { DirectoryConnection, DirectoryServer } from '../../src/core/directory-connection.js';
-import { DeviceId } from '../../src/core/device-id.js';
-import { decodeDirectoryMessage, encodeTimeAlivePing, type DirectoryMessage, type TimeAlivePing } from '../../src/core/directory.js';
-import { FrameConnection } from '../../src/core/frame-connection.js';
+import { DirectoryConnection, DirectoryServer } from '../../../src/services/directory/connection.js';
+import { DeviceId } from '../../../src/core/device-id.js';
+import {
+  decodeDirectoryMessage,
+  encodeTimeAlivePing,
+  type DirectoryMessage,
+  type TimeAlivePing,
+} from '../../../src/services/directory/codec.js';
+import { FrameConnection } from '../../../src/core/frame-connection.js';
+import { ServiceRegistry } from '../../../src/core/service-registry.js';
 
 function waitForEvent<T>(
   emitter: { once(event: string, listener: (arg: T) => void): unknown },
   event: string,
 ): Promise<T> {
   return new Promise((resolve) => emitter.once(event, resolve));
+}
+
+function registryWith(...services: { serviceName: string; port: number }[]): ServiceRegistry {
+  const registry = new ServiceRegistry();
+  for (const service of services) registry.register(service);
+  return registry;
 }
 
 describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () => {
@@ -31,7 +43,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
       { serviceName: 'BeatInfo', port: 33333 },
     ];
 
-    const server = new DirectoryServer(serverDeviceId, () => ourServices);
+    const server = new DirectoryServer(serverDeviceId, registryWith(...ourServices));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -64,7 +76,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const serverDeviceId = DeviceId.random();
     const clientDeviceId = DeviceId.random();
 
-    const server = new DirectoryServer(serverDeviceId, () => []);
+    const server = new DirectoryServer(serverDeviceId);
     servers.push(server);
     const port = await server.listen(0);
 
@@ -79,7 +91,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
   });
 
   it('does not close the connection after the initial exchange', async () => {
-    const server = new DirectoryServer(DeviceId.random(), () => [{ serviceName: 'StateMap', port: 1 }]);
+    const server = new DirectoryServer(DeviceId.random(), registryWith({ serviceName: 'StateMap', port: 1 }));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -100,7 +112,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
 
   it('auto-replies to a TimeAlive ping with the value zeroed and its own id as sender', async () => {
     const serverDeviceId = DeviceId.random();
-    const server = new DirectoryServer(serverDeviceId, () => []);
+    const server = new DirectoryServer(serverDeviceId);
     servers.push(server);
     const port = await server.listen(0);
 
@@ -142,14 +154,17 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const serverDeviceId = DeviceId.random();
     const clientDeviceId = DeviceId.random();
 
-    const server = new DirectoryServer(serverDeviceId, () => [{ serviceName: 'FileTransfer', port: 999 }]);
+    const server = new DirectoryServer(serverDeviceId, registryWith({ serviceName: 'FileTransfer', port: 999 }));
     servers.push(server);
     const port = await server.listen(0);
 
     const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
-    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, () => [
-      { serviceName: 'BeatInfo', port: 111 },
-    ]);
+    const client = await DirectoryConnection.connect(
+      '127.0.0.1',
+      port,
+      clientDeviceId,
+      registryWith({ serviceName: 'BeatInfo', port: 111 }),
+    );
     connections.push(client);
     const accepted = await acceptedPromise;
     connections.push(accepted);
@@ -165,7 +180,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
   });
 
   it('handles multiple independent client connections to one server', async () => {
-    const server = new DirectoryServer(DeviceId.random(), () => [{ serviceName: 'StateMap', port: 1 }]);
+    const server = new DirectoryServer(DeviceId.random(), registryWith({ serviceName: 'StateMap', port: 1 }));
     servers.push(server);
     const port = await server.listen(0);
 

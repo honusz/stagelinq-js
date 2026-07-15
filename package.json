@@ -14,6 +14,10 @@
       "types": "./dist/core/index.d.ts",
       "default": "./dist/core/index.js"
     },
+    "./directory": {
+      "types": "./dist/services/directory/index.d.ts",
+      "default": "./dist/services/directory/index.js"
+    },
     "./statemap": {
       "types": "./dist/services/statemap/index.d.ts",
       "default": "./dist/services/statemap/index.js"

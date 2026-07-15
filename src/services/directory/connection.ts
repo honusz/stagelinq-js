@@ -6,14 +6,13 @@ import {
   type DirectoryMessage,
   type DirectoryServiceAnnouncement,
   type TimeAlivePing,
-} from './directory.js';
-import type { DeviceId } from './device-id.js';
-import { FrameConnection, FrameServer } from './frame-connection.js';
-import { TypedEventEmitter, type EventMap } from './typed-emitter.js';
+} from './codec.js';
+import type { DeviceId } from '../../core/device-id.js';
+import { FrameConnection, FrameServer } from '../../core/frame-connection.js';
+import { ServiceRegistry, type RegisteredService } from '../../core/service-registry.js';
+import { TypedEventEmitter, type EventMap } from '../../core/typed-emitter.js';
 
 const ZERO_TIME_ALIVE_VALUE = Buffer.alloc(8);
-
-export type DirectoryServices = readonly Omit<DirectoryServiceAnnouncement, 'deviceId'>[];
 
 interface DirectoryConnectionEvents extends EventMap {
   /** Fired once per announced service, as each one arrives. */
@@ -32,7 +31,7 @@ interface DirectoryConnectionEvents extends EventMap {
  * underlying connection was dialed out or accepted. There is no
  * client/server split in here: on construction this always asks the peer
  * for its service list, and it always stands ready to answer if the peer
- * asks back, replying with whatever `getServices` currently returns. Same
+ * asks back, replying with whatever `registry` currently holds. Same
  * treatment as TimeAlive keepalives already got — nothing outside this
  * class has to know or care which side initiated the TCP connection.
  * `FrameConnection.connect`/`FrameServer` (dial vs accept) stay
@@ -47,25 +46,25 @@ interface DirectoryConnectionEvents extends EventMap {
 export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEvents> {
   private readonly connection: FrameConnection<DirectoryMessage>;
   private readonly ourDeviceId: DeviceId;
-  private readonly getServices: () => DirectoryServices;
+  private readonly registry: ServiceRegistry;
   private readonly announced = new Map<string, DirectoryServiceAnnouncement>();
 
   constructor(
     connection: FrameConnection<DirectoryMessage>,
     ourDeviceId: DeviceId,
-    getServices: () => DirectoryServices = () => [],
+    registry: ServiceRegistry = new ServiceRegistry(),
   ) {
     super();
     this.connection = connection;
     this.ourDeviceId = ourDeviceId;
-    this.getServices = getServices;
+    this.registry = registry;
 
     this.connection.on('frame', (message) => {
       if (message.kind === 'announcement') {
         this.announced.set(message.announcement.serviceName, message.announcement);
         this.emit('service', message.announcement);
       } else if (message.kind === 'request') {
-        this.announceServices(this.getServices());
+        this.announceServices(this.registry.list());
         this.emit('request', message.deviceId);
       } else {
         this.connection.send(
@@ -99,7 +98,7 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
   }
 
   /** Sends our own service list. Called automatically in reply to a peer's request; safe to call unprompted. */
-  announceServices(services: DirectoryServices): void {
+  announceServices(services: readonly RegisteredService[]): void {
     // Same wire shape as a request (type 0x02 + our id) — real captures
     // show a responder prefixing its announcements with exactly this.
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
@@ -117,10 +116,10 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     host: string,
     port: number,
     ourDeviceId: DeviceId,
-    getServices?: () => DirectoryServices,
+    registry?: ServiceRegistry,
   ): Promise<DirectoryConnection> {
     const raw = await FrameConnection.connect(host, port, decodeDirectoryMessage);
-    return new DirectoryConnection(raw, ourDeviceId, getServices);
+    return new DirectoryConnection(raw, ourDeviceId, registry);
   }
 }
 
@@ -141,12 +140,12 @@ export class DirectoryServer extends TypedEventEmitter<DirectoryServerEvents> {
 
   constructor(
     private readonly ourDeviceId: DeviceId,
-    private readonly getServices: () => DirectoryServices,
+    private readonly registry: ServiceRegistry = new ServiceRegistry(),
   ) {
     super();
     this.server = new FrameServer<DirectoryMessage>(decodeDirectoryMessage);
     this.server.on('connection', (raw) => {
-      this.emit('connection', new DirectoryConnection(raw, this.ourDeviceId, this.getServices));
+      this.emit('connection', new DirectoryConnection(raw, this.ourDeviceId, this.registry));
     });
     this.server.on('error', (error) => this.emit('error', error));
   }
