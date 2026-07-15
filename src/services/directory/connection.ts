@@ -14,6 +14,16 @@ import { TypedEventEmitter, type EventMap } from '../../core/typed-emitter.js';
 
 const ZERO_TIME_ALIVE_VALUE = Buffer.alloc(8);
 
+/**
+ * Directory listing itself (with its own port) in its own service list is
+ * redundant but harmless — some real devices do it — and it's useful here
+ * as the reference implementation of the pattern every other service's
+ * server/listener should follow: register `{serviceName, port}` with the
+ * shared `ServiceRegistry` once you're actually listening, so Directory
+ * (and anything else reading the registry) picks it up automatically.
+ */
+const DIRECTORY_SERVICE_NAME = 'Directory';
+
 interface DirectoryConnectionEvents extends EventMap {
   /** Fired once per announced service, as each one arrives. */
   service: [DirectoryServiceAnnouncement];
@@ -150,12 +160,20 @@ export class DirectoryServer extends TypedEventEmitter<DirectoryServerEvents> {
     this.server.on('error', (error) => this.emit('error', error));
   }
 
-  /** Starts listening and resolves with the bound port (pass 0 for an OS-assigned ephemeral port). */
-  listen(port = 0): Promise<number> {
-    return this.server.listen(port);
+  /**
+   * Starts listening and resolves with the bound port (pass 0 for an
+   * OS-assigned ephemeral port). Registers Directory itself in the shared
+   * registry under that port, so it shows up in our own service list like
+   * any other service.
+   */
+  async listen(port = 0): Promise<number> {
+    const boundPort = await this.server.listen(port);
+    this.registry.register({ serviceName: DIRECTORY_SERVICE_NAME, port: boundPort });
+    return boundPort;
   }
 
   close(): Promise<void> {
+    this.registry.unregister(DIRECTORY_SERVICE_NAME);
     return this.server.close();
   }
 }

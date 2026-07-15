@@ -53,23 +53,28 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const accepted = await acceptedPromise;
     connections.push(accepted);
 
-    // Wait until the client has heard about all three services.
+    // The server also lists itself ("Directory" @ its own port), so the
+    // client should end up hearing about all three registered services
+    // plus that one.
+    const expectedCount = ourServices.length + 1;
     await new Promise<void>((resolve) => {
-      if (client.services.size >= ourServices.length) {
+      if (client.services.size >= expectedCount) {
         resolve();
         return;
       }
       client.on('service', () => {
-        if (client.services.size >= ourServices.length) resolve();
+        if (client.services.size >= expectedCount) resolve();
       });
     });
 
-    expect(client.services.size).toBe(3);
+    expect(client.services.size).toBe(4);
     const stateMap = client.services.get('StateMap');
     expect(stateMap?.port).toBe(11111);
     expect(stateMap?.deviceId.equals(serverDeviceId)).toBe(true);
     expect(client.services.get('FileTransfer')?.port).toBe(22222);
     expect(client.services.get('BeatInfo')?.port).toBe(33333);
+    expect(client.services.get('Directory')?.port).toBe(port);
+    expect(client.services.get('Directory')?.deviceId.equals(serverDeviceId)).toBe(true);
   });
 
   it('lets the server side learn the requesting client\'s device id', async () => {
@@ -192,5 +197,23 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
 
     expect(clientA.services.get('StateMap')?.port).toBe(1);
     expect(clientB.services.get('StateMap')?.port).toBe(1);
+  });
+
+  it('registers itself as a service on listen, at its own bound port', async () => {
+    const registry = new ServiceRegistry();
+    const server = new DirectoryServer(DeviceId.random(), registry);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    expect(registry.get('Directory')).toEqual({ serviceName: 'Directory', port });
+  });
+
+  it('unregisters itself on close', async () => {
+    const registry = new ServiceRegistry();
+    const server = new DirectoryServer(DeviceId.random(), registry);
+    await server.listen(0);
+    await server.close();
+
+    expect(registry.has('Directory')).toBe(false);
   });
 });
