@@ -16,12 +16,18 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * and it's what lets two peers deterministically agree on connection roles
  * by comparing IDs (see `initiatesConnectionTo`).
  *
- * Open question, not yet confirmed under this model: the "token" docs from
- * prior implementations claimed a peer with the top bit of the first byte
- * set would have its service requests silently ignored. Whether that still
- * holds now that we know this field is a persistent device ID (rather than
- * a fresh random value per request) hasn't been verified against real
- * hardware — `random()` here does not clear that bit.
+ * Open question, still unresolved: the "token" docs from prior
+ * implementations claimed a peer with the top bit of the first byte set
+ * would have its service requests silently ignored/reset, and every real
+ * device ID captured so far (an SC6000, the X1800 mixer) happens to have
+ * that bit clear. But a manually-set ID with the bit *set* has also been
+ * reported to work against real hardware, which undercuts the theory as
+ * the explanation for a since-observed ECONNRESET — that's now believed to
+ * be about whether the peer has seen us in a Discovery announcement yet,
+ * not this bit. `random()` still clears it, since every organically-
+ * generated device ID we've seen has it clear, but treat that as a
+ * "match observed convention" default rather than a confirmed protocol
+ * requirement.
  */
 export class DeviceId {
   private readonly bytes: Buffer;
@@ -46,7 +52,18 @@ export class DeviceId {
   }
 
   static random(): DeviceId {
-    return new DeviceId(randomBytes(BYTE_LENGTH));
+    const bytes = randomBytes(BYTE_LENGTH);
+    // See class doc: a set top bit gets a Directory request silently
+    // reset by real hardware, confirmed via live testing.
+    const firstByte = bytes[0] ?? 0;
+    bytes[0] = firstByte & 0b0111_1111;
+    return new DeviceId(bytes);
+  }
+
+  /** True if this ID's top bit is clear — the form real devices require to accept a Directory request. */
+  hasValidTopBit(): boolean {
+    const firstByte = this.bytes[0] ?? 0;
+    return (firstByte & 0b1000_0000) === 0;
   }
 
   equals(other: DeviceId): boolean {

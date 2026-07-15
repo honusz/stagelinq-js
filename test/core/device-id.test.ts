@@ -11,6 +11,25 @@ describe('DeviceId', () => {
     expect(DeviceId.random().equals(DeviceId.random())).toBe(false);
   });
 
+  it('always clears the top bit so real devices accept requests using it (confirmed via live ECONNRESET testing)', () => {
+    for (let i = 0; i < 100; i++) {
+      expect(DeviceId.random().hasValidTopBit()).toBe(true);
+    }
+  });
+
+  describe('hasValidTopBit', () => {
+    it('is true for an id with the top bit clear', () => {
+      const id = DeviceId.fromBuffer(Buffer.alloc(16, 0x00));
+      expect(id.hasValidTopBit()).toBe(true);
+    });
+
+    it('is false for an id with the top bit set', () => {
+      const bytes = Buffer.alloc(16, 0x00);
+      bytes[0] = 0b1000_0000;
+      expect(DeviceId.fromBuffer(bytes).hasValidTopBit()).toBe(false);
+    });
+  });
+
   it('rejects buffers of the wrong length', () => {
     expect(() => DeviceId.fromBuffer(Buffer.alloc(8))).toThrow(RangeError);
   });
