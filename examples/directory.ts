@@ -126,6 +126,21 @@ async function main(): Promise<void> {
 
   discovery.on('peer', (peer) => {
     const key = peer.deviceId.toUuid();
+
+    if (peer.connectionType === 'DISCOVERER_EXIT_') {
+      // A graceful exit is the clearest signal we get that a peer's
+      // announced ports are no longer valid — forget them so a stale
+      // Directory session's ports don't hang around after it's gone.
+      // (Not every device sends this on its way out, which is exactly why
+      // DirectoryConnection also clears a peer's entries on its own, the
+      // moment a *new* session tells us their current list — see its
+      // `resetRemoteRegistryOnce`.)
+      console.log(`\n${peer.deviceName} (${key}) left the network, forgetting its services.`);
+      registry.unregisterDevice(peer.deviceId);
+      seen.delete(key);
+      return;
+    }
+
     if (seen.has(key)) return;
     seen.add(key);
     if (warmedUp) {

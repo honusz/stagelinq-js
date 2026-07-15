@@ -58,6 +58,7 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
   private readonly ourDeviceId: DeviceId;
   private readonly registry: ServiceRegistry;
   private readonly announced = new Map<string, DirectoryServiceAnnouncement>();
+  private hasResetRemoteRegistry = false;
 
   constructor(
     connection: FrameConnection<DirectoryMessage>,
@@ -71,10 +72,16 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
 
     this.connection.on('frame', (message) => {
       if (message.kind === 'announcement') {
+        this.resetRemoteRegistryOnce(message.announcement.deviceId);
         this.announced.set(message.announcement.serviceName, message.announcement);
+        this.registry.register(message.announcement.deviceId, {
+          serviceName: message.announcement.serviceName,
+          port: message.announcement.port,
+        });
         this.emit('service', message.announcement);
       } else if (message.kind === 'request') {
-        this.announceServices(this.registry.list());
+        this.resetRemoteRegistryOnce(message.deviceId);
+        this.announceServices(this.registry.list(this.ourDeviceId));
         this.emit('request', message.deviceId);
       } else {
         this.connection.send(
@@ -119,6 +126,27 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
 
   close(): void {
     this.connection.close();
+  }
+
+  /**
+   * Wipes whatever this registry previously held for `deviceId`, once per
+   * connection, the first time a message carrying that id arrives.
+   *
+   * A fresh Directory session is the only trustworthy signal we get that a
+   * peer's announced service list is current — the peer may have power-
+   * cycled and come back with different ports, and not every device sends
+   * a Discovery `DISCOVERER_EXIT_` on its way out, so nothing upstream can
+   * be relied on to have cleared stale entries already. Triggering on the
+   * first message of *either* kind (not just `announcement`) also covers
+   * the edge case of a peer that currently offers zero services: it still
+   * sends the request-echo header real responders prefix their (possibly
+   * empty) announcement with, so this still fires and correctly leaves the
+   * registry empty rather than stuck on stale data.
+   */
+  private resetRemoteRegistryOnce(deviceId: DeviceId): void {
+    if (this.hasResetRemoteRegistry) return;
+    this.hasResetRemoteRegistry = true;
+    this.registry.unregisterDevice(deviceId);
   }
 
   /** Dials out to a peer's Directory port and wraps the connection. */
@@ -168,12 +196,12 @@ export class DirectoryServer extends TypedEventEmitter<DirectoryServerEvents> {
    */
   async listen(port = 0): Promise<number> {
     const boundPort = await this.server.listen(port);
-    this.registry.register({ serviceName: DIRECTORY_SERVICE_NAME, port: boundPort });
+    this.registry.register(this.ourDeviceId, { serviceName: DIRECTORY_SERVICE_NAME, port: boundPort });
     return boundPort;
   }
 
   close(): Promise<void> {
-    this.registry.unregister(DIRECTORY_SERVICE_NAME);
+    this.registry.unregister(this.ourDeviceId, DIRECTORY_SERVICE_NAME);
     return this.server.close();
   }
 }

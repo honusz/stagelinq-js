@@ -17,9 +17,9 @@ function waitForEvent<T>(
   return new Promise((resolve) => emitter.once(event, resolve));
 }
 
-function registryWith(...services: { serviceName: string; port: number }[]): ServiceRegistry {
+function registryWith(deviceId: DeviceId, ...services: { serviceName: string; port: number }[]): ServiceRegistry {
   const registry = new ServiceRegistry();
-  for (const service of services) registry.register(service);
+  for (const service of services) registry.register(deviceId, service);
   return registry;
 }
 
@@ -43,7 +43,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
       { serviceName: 'BeatInfo', port: 33333 },
     ];
 
-    const server = new DirectoryServer(serverDeviceId, registryWith(...ourServices));
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, ...ourServices));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -96,7 +96,8 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
   });
 
   it('does not close the connection after the initial exchange', async () => {
-    const server = new DirectoryServer(DeviceId.random(), registryWith({ serviceName: 'StateMap', port: 1 }));
+    const serverDeviceId = DeviceId.random();
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -159,7 +160,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const serverDeviceId = DeviceId.random();
     const clientDeviceId = DeviceId.random();
 
-    const server = new DirectoryServer(serverDeviceId, registryWith({ serviceName: 'FileTransfer', port: 999 }));
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, { serviceName: 'FileTransfer', port: 999 }));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -168,7 +169,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
       '127.0.0.1',
       port,
       clientDeviceId,
-      registryWith({ serviceName: 'BeatInfo', port: 111 }),
+      registryWith(clientDeviceId, { serviceName: 'BeatInfo', port: 111 }),
     );
     connections.push(client);
     const accepted = await acceptedPromise;
@@ -185,7 +186,8 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
   });
 
   it('handles multiple independent client connections to one server', async () => {
-    const server = new DirectoryServer(DeviceId.random(), registryWith({ serviceName: 'StateMap', port: 1 }));
+    const serverDeviceId = DeviceId.random();
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }));
     servers.push(server);
     const port = await server.listen(0);
 
@@ -200,20 +202,87 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
   });
 
   it('registers itself as a service on listen, at its own bound port', async () => {
+    const ourDeviceId = DeviceId.random();
     const registry = new ServiceRegistry();
-    const server = new DirectoryServer(DeviceId.random(), registry);
+    const server = new DirectoryServer(ourDeviceId, registry);
     servers.push(server);
     const port = await server.listen(0);
 
-    expect(registry.get('Directory')).toEqual({ serviceName: 'Directory', port });
+    expect(registry.get(ourDeviceId, 'Directory')).toEqual({ serviceName: 'Directory', port });
   });
 
   it('unregisters itself on close', async () => {
+    const ourDeviceId = DeviceId.random();
     const registry = new ServiceRegistry();
-    const server = new DirectoryServer(DeviceId.random(), registry);
+    const server = new DirectoryServer(ourDeviceId, registry);
     await server.listen(0);
     await server.close();
 
-    expect(registry.has('Directory')).toBe(false);
+    expect(registry.has(ourDeviceId, 'Directory')).toBe(false);
+  });
+
+  it('mirrors a peer\'s announcements into the shared registry under their device id', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }));
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const clientRegistry = new ServiceRegistry();
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
+    connections.push(client);
+
+    await waitForEvent<void>(client, 'service');
+
+    // Same information the client's own `.services` map holds, but
+    // reachable from the shared registry without needing a reference to
+    // this specific connection — the point of the shared table.
+    expect(clientRegistry.get(serverDeviceId, 'StateMap')).toEqual({ serviceName: 'StateMap', port: 1 });
+    expect(clientRegistry.get(serverDeviceId, 'Directory')).toEqual({ serviceName: 'Directory', port });
+  });
+
+  it('replaces a peer\'s stale registry entries when a new session announces a different service set', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const serverRegistry = new ServiceRegistry();
+    serverRegistry.register(serverDeviceId, { serviceName: 'StateMap', port: 1 });
+    serverRegistry.register(serverDeviceId, { serviceName: 'FileTransfer', port: 2 });
+
+    const server = new DirectoryServer(serverDeviceId, serverRegistry);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const clientRegistry = new ServiceRegistry();
+
+    // First session: client learns the server's original two services.
+    const firstClient = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
+    await waitForEvent<void>(firstClient, 'service');
+    await new Promise((resolve) => setTimeout(resolve, 50)); // let any remaining announcements land
+    firstClient.close();
+
+    expect(clientRegistry.list(serverDeviceId).map((s) => s.serviceName).sort()).toEqual([
+      'Directory',
+      'FileTransfer',
+      'StateMap',
+    ]);
+
+    // Simulate the server power-cycling and coming back with a different
+    // service set: FileTransfer is gone, BeatInfo is new.
+    serverRegistry.unregister(serverDeviceId, 'FileTransfer');
+    serverRegistry.register(serverDeviceId, { serviceName: 'BeatInfo', port: 3 });
+
+    // Second, independent session to the same server/device id.
+    const secondClient = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
+    connections.push(secondClient);
+    await waitForEvent<void>(secondClient, 'service');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // The stale FileTransfer entry from the first session must be gone,
+    // not merged with the new set.
+    expect(clientRegistry.list(serverDeviceId).map((s) => s.serviceName).sort()).toEqual([
+      'BeatInfo',
+      'Directory',
+      'StateMap',
+    ]);
   });
 });
