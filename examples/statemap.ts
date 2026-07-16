@@ -25,10 +25,24 @@ import { DeviceId, Discovery, loadConfig, ServiceRegistry, type DiscoveryPeer } 
 import { DirectoryConnection, DirectoryServer } from '../src/services/directory/index.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
 
+function sleep(p_ms: number) {
+	return new Promise((resolve) => setTimeout(resolve, p_ms));
+}
+
 // A representative slice of Player_States.txt: enough to get a hit
 // regardless of which deck(s) a given peer has loaded, without
 // subscribing to every path we know about.
 const INTERESTING_STATES = [
+  '/Client/Preferences/Player',
+  '/Client/Preferences/PlayerJogColorA',
+  '/Client/Preferences/PlayerJogColorB',
+  '/Client/Librarian/DevicesController/CurrentDevice',
+  '/Client/Librarian/DevicesController/CurrentDeviceNetworkPath',
+  '/Client/Librarian/DevicesController/HasSDCardConnected',
+  '/Client/Librarian/DevicesController/HasUsbDeviceConnected',
+  '/Engine/Master/MasterTempo',
+  '/Engine/Sync/Network/MasterStatus',
+  '/Engine/Sync/Network/SyncType',
   '/Engine/DeckCount',
   '/Engine/Master/MasterTempo',
   '/GUI/Decks/Deck/ActiveDeck',
@@ -36,6 +50,8 @@ const INTERESTING_STATES = [
     `/Engine/Deck${deck}/Play`,
     `/Engine/Deck${deck}/PlayState`,
     `/Engine/Deck${deck}/CurrentBPM`,
+    `/Engine/Deck${deck}/DeckIsMaster`,
+    `/Engine/Deck${deck}/ExternalMixerVolume`,
     `/Engine/Deck${deck}/Track/SongName`,
     `/Engine/Deck${deck}/Track/ArtistName`,
     `/Engine/Deck${deck}/Track/TrackLength`,
@@ -62,7 +78,7 @@ function watchPeerStateMap(peer: DiscoveryPeer, host: string, port: number, ourD
       console.log(`  Connected to ${peer.deviceName}'s StateMap on port ${port}, subscribing to ${INTERESTING_STATES.length} states...`);
 
       stateMap.on('response', ({ name, json }) => {
-        console.log(`  <- ${name} = ${formatValue(json)}`);
+        console.log(`{${peer.deviceId.toUuid()}}  <- ${name} = ${formatValue(json)}`);
       });
       stateMap.on('request', (name) => {
         console.log(`  Peer requested ${name} from us (we don't own any state, ignoring)`);
@@ -73,15 +89,21 @@ function watchPeerStateMap(peer: DiscoveryPeer, host: string, port: number, ourD
       stateMap.on('close', () => {
         console.log(`  StateMap connection to ${peer.deviceName} closed`);
       });
-
+      
       stateMap.requestAll(INTERESTING_STATES);
+
     })
     .catch((error: unknown) => {
       console.error(`  StateMap connection to ${peer.deviceName} failed:`, error);
     });
 }
 
-async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry: ServiceRegistry): Promise<void> {
+async function inspectPeer(
+  peer: DiscoveryPeer,
+  ourDeviceId: DeviceId,
+  registry: ServiceRegistry,
+  directoryConnections: DirectoryConnection[],
+): Promise<void> {
   console.log(
     `\nFound ${peer.deviceName} (${peer.deviceId.toUuid()}) @ ${peer.address}:${peer.servicePort} — ` +
       `${peer.softwareName} ${peer.softwareVersion}`,
@@ -99,6 +121,7 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry:
 
   try {
     const directory = await DirectoryConnection.connect(peer.address, peer.servicePort, ourDeviceId, registry);
+    directoryConnections.push(directory);
     directory.on('error', (error) => {
       console.error(`  Directory connection error (${peer.deviceName}):`, error.message);
     });
@@ -126,7 +149,15 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry:
     });
 
     const stateMapService = directory.services.get('StateMap');
-    directory.close();
+
+    // Deliberately *not* closing the Directory connection here: real
+    // captures show a peer keeping its Directory session open (exchanging
+    // TimeAlive keepalives) well past when its StateMap connection is
+    // opened and already answering — closing Directory right after reading
+    // the service list looks like it may be why the player was never
+    // servicing our StateMap requests. It's kept alive for the lifetime of
+    // this peer instead, and torn down (via `directoryConnections`) only
+    // on shutdown.
 
     if (!stateMapService) {
       console.log('  No StateMap service advertised, skipping.');
@@ -172,6 +203,7 @@ async function main(): Promise<void> {
   // where StateMap is just another service that happened to register
   // itself.
   const registry = new ServiceRegistry();
+  const directoryConnections: DirectoryConnection[] = [];
 
   const directoryServer = new DirectoryServer(config.deviceId, registry);
   directoryServer.on('connection', handleAcceptedDirectory);
@@ -212,7 +244,7 @@ async function main(): Promise<void> {
     if (seen.has(key)) return;
     seen.add(key);
     if (warmedUp) {
-      void inspectPeer(peer, config.deviceId, registry);
+      void inspectPeer(peer, config.deviceId, registry, directoryConnections);
     } else {
       pending.push(peer);
     }
@@ -227,10 +259,11 @@ async function main(): Promise<void> {
   console.log(`Waiting ${warmupMs}ms for peers to hear our announcement before connecting to any of them...\n`);
   await new Promise((resolve) => setTimeout(resolve, warmupMs));
   warmedUp = true;
-  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry);
+  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry, directoryConnections);
 
   const shutdown = async (): Promise<void> => {
     console.log('\nShutting down...');
+    for (const directory of directoryConnections) directory.close();
     await discovery.close();
     await directoryServer.close();
     await stateMapServer.close();

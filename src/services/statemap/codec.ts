@@ -18,15 +18,23 @@ const StateMapCommand = {
 } as const;
 
 /**
- * Sentinel written in the value's length slot instead of a real
- * byte-length. On a `Request` it's simply always present (a request never
- * carries a value) — though evidently not a fixed value: one real capture
- * used 0xFFFFFFFF there, another used 0x0000000A, and both were accepted,
- * so it's read but never interpreted. On a `Response` it means
+ * Sentinel written in the value's length slot of a `Response` meaning
  * "rejected" — the peer doesn't have this state.
  */
 const NO_VALUE = 0xffffffff;
-const SUBSCRIBE = 0x00000000; // observed in a capture, but not confirmed to be meaningful
+
+/**
+ * Trailing 4-byte field on a `Request`, in the same slot `NO_VALUE`
+ * occupies on a `Response`. A request never carries a value, so this slot
+ * is always present but has nothing to encode — except it turns out the
+ * value written here isn't inert: a real device silently dropped requests
+ * sent with `NO_VALUE` (0xFFFFFFFF) here, and only responded once this was
+ * `0x00000000` instead, matching what a known-working StageLinq
+ * implementation actually sends. Kept as its own constant (rather than
+ * reusing `NO_VALUE`) since the two now have confirmed, different meanings
+ * despite sharing a slot.
+ */
+const SUBSCRIBE = 0x00000000;
 
 /** Same name this codec expects to see in the connection-opening handshake — see {@link tryDecodeConnectHandshake}. */
 const SERVICE_NAME = 'StateMap';
@@ -70,7 +78,7 @@ export function encodeStateMapRequest(name: string): Buffer {
     .writeAscii(STATEMAP_MAGIC)
     .writeUInt32(StateMapCommand.Request)
     .writeNetworkString(name)
-    .writeUInt32(NO_VALUE) // observed in a capture, but not confirmed to be meaningful
+    .writeUInt32(SUBSCRIBE) // confirmed against a known-working capture — NO_VALUE (0xFFFFFFFF) here appears to be silently ignored/rejected by real devices
     .toBuffer();
   return new ByteWriter().writeUInt32(body.length).writeBytes(body).toBuffer();
 }
