@@ -193,7 +193,7 @@ export function decodeStateMapMessage(reader: ByteReader): StateMapMessage {
       return { kind: 'request', name };
     case StateMapCommand.Response:
       return { kind: 'response', name, json: readValueOrNull(body) };
-    case StateMapCommand.Push:
+    case StateMapCommand.Push: //TODO: confirm this is actually distinct from Response, and if so, whether it has a different meaning or is just a synonym
       return { kind: 'response', name, json: readValueOrNull(body) };
     default:
       throw new UnknownStateMapCommandError(command);

@@ -55,7 +55,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.examples.json",
     "example:discover": "tsx examples/discover.ts",
     "example:directory": "tsx examples/directory.ts",
-    "example:statemap": "tsx examples/statemap.ts"
+    "example:statemap": "tsx examples/statemap.ts",
+    "example:beatinfo": "tsx examples/beatinfo.ts"
   },
   "keywords": [
     "stagelinq",
