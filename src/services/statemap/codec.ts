@@ -15,6 +15,7 @@ const STATEMAP_MAGIC = 'smaa';
 const StateMapCommand = {
   Request: 0x000007d2,
   Response: 0x00000000,
+  Push: 0x000007d1, // observed in a capture, but not confirmed to be distinct from Response
 } as const;
 
 /**
@@ -191,6 +192,8 @@ export function decodeStateMapMessage(reader: ByteReader): StateMapMessage {
     case StateMapCommand.Request:
       return { kind: 'request', name };
     case StateMapCommand.Response:
+      return { kind: 'response', name, json: readValueOrNull(body) };
+    case StateMapCommand.Push:
       return { kind: 'response', name, json: readValueOrNull(body) };
     default:
       throw new UnknownStateMapCommandError(command);

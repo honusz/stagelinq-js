@@ -41,6 +41,10 @@ import { StateMapConnection, StateMapServer, parseStateValue } from '../src/serv
 // regardless of which deck(s) a given peer has loaded, without
 // subscribing to every path we know about.
 const INTERESTING_STATES = [
+  '/Mixer/ChannelAssignment1',
+  '/Mixer/ChannelAssignment2',  
+  '/Mixer/CH1faderPosition',
+  '/Mixer/CH2faderPosition',
   '/Mixer/NumberOfChannels',
   '/Client/Preferences/Player',
   '/Client/Preferences/PlayerJogColorA',
