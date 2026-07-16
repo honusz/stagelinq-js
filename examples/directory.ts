@@ -1,9 +1,16 @@
 /**
  * Manual test script for Discovery + Directory together, exercising both
- * directions: it dials out to every peer it discovers and asks for their
- * service list, *and* it runs its own DirectoryServer so peers that dial
- * us (e.g. the X1800, or anything else with a lower DeviceId) get a real
- * answer instead of an ECONNREFUSED.
+ * roles: for each peer it discovers, `connectToPeer` decides — per
+ * `DeviceId.initiatesConnectionTo`, not this script — whether we dial out
+ * to ask for its service list, or wait for it to dial our own
+ * DirectoryServer instead. Which way the TCP connection actually went is
+ * meant to be transparent from here on: either way you get back a live
+ * DirectoryConnection.
+ *
+ * (Its counterpart on the passive side: a peer with a numerically higher
+ * DeviceId than ours, e.g. the X1800 mixer or software using a near-zero
+ * id, dials *us* — this script's own DirectoryServer is what answers
+ * that.)
  *
  *   pnpm example:directory
  *
@@ -28,10 +35,15 @@
  * would show up as an ECONNRESET independent of anything about the id
  * itself.
  */
-import { DeviceId, Discovery, loadConfig, ServiceRegistry, type DiscoveryPeer } from '../src/core/index.js';
+import { DeviceId, Discovery, connectToPeer, waitForConnectionFrom, loadConfig, ServiceRegistry, type DiscoveryPeer } from '../src/core/index.js';
 import { DirectoryConnection, DirectoryServer } from '../src/services/directory/index.js';
 
-async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry: ServiceRegistry): Promise<void> {
+async function inspectPeer(
+  peer: DiscoveryPeer,
+  ourDeviceId: DeviceId,
+  registry: ServiceRegistry,
+  directoryServer: DirectoryServer,
+): Promise<void> {
   console.log(
     `\nFound ${peer.deviceName} (${peer.deviceId.toUuid()}) @ ${peer.address}:${peer.servicePort} — ` +
       `${peer.softwareName} ${peer.softwareVersion}`,
@@ -47,8 +59,30 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry:
     return;
   }
 
+  // Which side dials is a protocol-level decision, per DeviceId — not
+  // something this script should second-guess. `connectToPeer` makes that
+  // call; we only need to know it here to decide which *local* policy
+  // applies afterward (see below).
+  const weInitiate = ourDeviceId.initiatesConnectionTo(peer.deviceId);
+
   try {
-    const directory = await DirectoryConnection.connect(peer.address, peer.servicePort, ourDeviceId, registry);
+    const directory = await connectToPeer(
+      peer.deviceId,
+      ourDeviceId,
+      () => DirectoryConnection.connect(peer.address, peer.servicePort, ourDeviceId, registry),
+      () => waitForConnectionFrom<DirectoryConnection>(directoryServer, peer.address),
+    );
+
+    if (!weInitiate) {
+      // This peer dialed us — `handleAcceptedConnection` already logged
+      // it and attached listeners the moment `directoryServer` accepted
+      // the socket, and per the same lesson learned building StateMap, an
+      // inbound connection should stay open like any other accepted one,
+      // not get the short probe-and-close treatment below.
+      console.log(`  (${peer.deviceName} dialed us, as expected for this DeviceId pairing — leaving it open)`);
+      return;
+    }
+
     directory.on('service', (service) => {
       console.log(`  - ${service.serviceName} @ port ${service.port}`);
     });
@@ -144,7 +178,7 @@ async function main(): Promise<void> {
     if (seen.has(key)) return;
     seen.add(key);
     if (warmedUp) {
-      void inspectPeer(peer, config.deviceId, registry);
+      void inspectPeer(peer, config.deviceId, registry, directoryServer);
     } else {
       pending.push(peer);
     }
@@ -159,7 +193,7 @@ async function main(): Promise<void> {
   console.log(`Waiting ${warmupMs}ms for peers to hear our announcement before connecting to any of them...\n`);
   await new Promise((resolve) => setTimeout(resolve, warmupMs));
   warmedUp = true;
-  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry);
+  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry, directoryServer);
 
   const shutdown = async (): Promise<void> => {
     console.log('\nShutting down...');
