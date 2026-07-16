@@ -50,6 +50,11 @@ export class FrameConnection<T> extends TypedEventEmitter<FrameConnectionEvents<
     return this.socket.remotePort;
   }
 
+  /** This end's own local port for this connection (e.g. needed to mirror what a real StateMap/BeatInfo dialer sends in its opening handshake). */
+  get localPort(): number | undefined {
+    return this.socket.localPort;
+  }
+
   send(buffer: Buffer): void {
     this.socket.write(buffer);
   }

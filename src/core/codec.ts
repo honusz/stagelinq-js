@@ -85,6 +85,18 @@ export class ByteReader {
     return value;
   }
 
+  /**
+   * Returns a copy of the next `length` bytes without advancing the
+   * cursor. Meant for a decoder that needs to look ahead to disambiguate
+   * two message shapes before committing to either read — e.g. a leading
+   * zero alone isn't proof of anything in particular; whatever's actually
+   * further in may need inspecting first.
+   */
+  peekBytes(length: number): Buffer {
+    this.need(length);
+    return Buffer.from(this.buffer.subarray(this.cursor, this.cursor + length));
+  }
+
   /** Reads a fixed-length ASCII tag (e.g. the "airD" discovery magic). */
   readAscii(length: number): string {
     return this.readBytes(length).toString('ascii');
