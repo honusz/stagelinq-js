@@ -6,15 +6,17 @@
  *
  *   pnpm example:statemap
  *
- * Like examples/directory.ts, `connectToPeer` decides whether we dial a
- * peer's Directory port or wait for it to dial our own DirectoryServer —
- * per `DeviceId.initiatesConnectionTo`, not this script. The same DeviceId
- * pairing governs *every* connection between these two peers, not just
- * Directory: if a peer's expected to dial us for Directory, it's expected
- * to dial us for StateMap too, so `handleAcceptedStateMap` watches an
- * accepted StateMap connection exactly the same way `watchPeerStateMap`
- * watches one we dialed out ourselves (see `watchStateMap`) — which side
- * opened the TCP connection doesn't change what we do with it.
+ * Like examples/directory.ts, `DeviceId.initiatesConnectionTo` decides
+ * whether we dial a peer's Directory port or leave it alone and let it
+ * dial our own DirectoryServer instead — the passive case has nothing to
+ * wait for, since accepting is already handled permanently by
+ * `directoryServer`'s own `connection` listener. The same DeviceId pairing
+ * governs *every* connection between these two peers, not just Directory:
+ * if a peer's expected to dial us for Directory, it's expected to dial us
+ * for StateMap too, so `handleAcceptedStateMap` watches an accepted
+ * StateMap connection exactly the same way `watchPeerStateMap` watches one
+ * we dialed out ourselves (see `watchStateMap`) — which side opened the
+ * TCP connection doesn't change what we do with it.
  *
  * This also runs its own DirectoryServer *and* StateMapServer so peers
  * that dial us get real answers — both register themselves into the same
@@ -31,7 +33,7 @@
  * up, since the whole point is watching values change over time. They
  * stay open until this script is stopped.
  */
-import { DeviceId, Discovery, connectToPeer, waitForConnectionFrom, loadConfig, ServiceRegistry, type DiscoveryPeer } from '../src/core/index.js';
+import { DeviceId, Discovery, loadConfig, ServiceRegistry, type DiscoveryPeer } from '../src/core/index.js';
 import { DirectoryConnection, DirectoryServer } from '../src/services/directory/index.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
 
@@ -39,6 +41,7 @@ import { StateMapConnection, StateMapServer, parseStateValue } from '../src/serv
 // regardless of which deck(s) a given peer has loaded, without
 // subscribing to every path we know about.
 const INTERESTING_STATES = [
+  '/Mixer/NumberOfChannels',
   '/Client/Preferences/Player',
   '/Client/Preferences/PlayerJogColorA',
   '/Client/Preferences/PlayerJogColorB',
@@ -119,7 +122,6 @@ async function inspectPeer(
   ourDeviceId: DeviceId,
   registry: ServiceRegistry,
   directoryConnections: DirectoryConnection[],
-  directoryServer: DirectoryServer,
 ): Promise<void> {
   console.log(
     `\nFound ${peer.deviceName} (${peer.deviceId.toUuid()}) @ ${peer.address}:${peer.servicePort} — ` +
@@ -131,7 +133,8 @@ async function inspectPeer(
     return;
   }
 
-  if (peer.softwareName === 'OfflineAnalyzer' || peer.softwareName === 'JM08') {
+  // if (peer.softwareName === 'OfflineAnalyzer' || peer.softwareName === 'JM08') {
+  if (peer.softwareName === 'OfflineAnalyzer' ) {
     console.log('  Skipping known non-Directory peer.');
     return;
   }
@@ -140,23 +143,19 @@ async function inspectPeer(
   // examples/directory.ts. The same pairing decides every connection
   // between these two peers, not just Directory: if this peer is expected
   // to dial us for Directory, it's expected to dial us for StateMap too,
-  // and handleAcceptedStateMap (wired to stateMapServer) already watches
-  // whatever arrives there — there's nothing more to do here in that case.
-  const weInitiate = ourDeviceId.initiatesConnectionTo(peer.deviceId);
+  // and both are already handled, permanently, by handleAcceptedDirectory
+  // and handleAcceptedStateMap — whenever that happens, there's nothing
+  // more to do here, and nothing to dial or wait for.
+  if (!ourDeviceId.initiatesConnectionTo(peer.deviceId)) {
+    console.log(
+      `  (expecting ${peer.deviceName} to dial us, per DeviceId — handleAcceptedDirectory/handleAcceptedStateMap cover it whenever it does)`,
+    );
+    return;
+  }
 
   try {
-    const directory = await connectToPeer(
-      peer.deviceId,
-      ourDeviceId,
-      () => DirectoryConnection.connect(peer.address, peer.servicePort, ourDeviceId, registry),
-      () => waitForConnectionFrom<DirectoryConnection>(directoryServer, peer.address),
-    );
+    const directory = await DirectoryConnection.connect(peer.address, peer.servicePort, ourDeviceId, registry);
     directoryConnections.push(directory);
-
-    if (!weInitiate) {
-      console.log(`  (${peer.deviceName} dialed us, as expected for this DeviceId pairing — leaving Directory open, watching for its StateMap dial-in)`);
-      return;
-    }
 
     directory.on('error', (error) => {
       console.error(`  Directory connection error (${peer.deviceName}):`, error.message);
@@ -276,7 +275,7 @@ async function main(): Promise<void> {
     if (seen.has(key)) return;
     seen.add(key);
     if (warmedUp) {
-      void inspectPeer(peer, config.deviceId, registry, directoryConnections, directoryServer);
+      void inspectPeer(peer, config.deviceId, registry, directoryConnections);
     } else {
       pending.push(peer);
     }
@@ -291,7 +290,7 @@ async function main(): Promise<void> {
   console.log(`Waiting ${warmupMs}ms for peers to hear our announcement before connecting to any of them...\n`);
   await new Promise((resolve) => setTimeout(resolve, warmupMs));
   warmedUp = true;
-  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry, directoryConnections, directoryServer);
+  for (const peer of pending) void inspectPeer(peer, config.deviceId, registry, directoryConnections);
 
   const shutdown = async (): Promise<void> => {
     console.log('\nShutting down...');
