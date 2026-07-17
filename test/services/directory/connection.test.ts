@@ -3,6 +3,7 @@ import { DirectoryConnection, DirectoryServer } from '../../../src/services/dire
 import { DeviceId } from '../../../src/core/device-id.js';
 import {
   decodeDirectoryMessage,
+  encodeDirectoryRequest,
   encodeTimeAlivePing,
   type DirectoryMessage,
   type TimeAlivePing,
@@ -239,6 +240,91 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     // this specific connection — the point of the shared table.
     expect(clientRegistry.get(serverDeviceId, 'StateMap')).toEqual({ serviceName: 'StateMap', port: 1 });
     expect(clientRegistry.get(serverDeviceId, 'Directory')).toEqual({ serviceName: 'Directory', port });
+  });
+
+  it('does not re-announce for a request-shaped frame arriving within the debounce window, but does once it elapses', async () => {
+    const serverDeviceId = DeviceId.random();
+    const debounceMs = 100;
+    const server = new DirectoryServer(
+      serverDeviceId,
+      registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }),
+      debounceMs,
+    );
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const raw = await FrameConnection.connect('127.0.0.1', port, decodeDirectoryMessage);
+    const accepted = await acceptedPromise;
+    connections.push(accepted);
+
+    const peerDeviceId = DeviceId.random();
+    let requestFramesFromServer = 0;
+    raw.on('frame', (message) => {
+      if (message.kind === 'request') requestFramesFromServer++;
+    });
+
+    // The server's own construction-time auto-request already counts as one.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requestFramesFromServer).toBe(1);
+
+    // A genuine first ask (lastAnnouncedAt is still -Infinity) gets a real
+    // reply — the echo request-shaped frame, counted here too.
+    raw.send(encodeDirectoryRequest(peerDeviceId));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requestFramesFromServer).toBe(2);
+
+    // A second request-shaped frame, well within the debounce window,
+    // does not get a fresh reply — this is exactly the shape a peer's own
+    // echoed reply-header would have, which is the scenario this guards
+    // against.
+    raw.send(encodeDirectoryRequest(peerDeviceId));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requestFramesFromServer).toBe(2);
+
+    // Once the debounce window has fully elapsed, a new request is
+    // treated as genuine again.
+    await new Promise((resolve) => setTimeout(resolve, debounceMs));
+    raw.send(encodeDirectoryRequest(peerDeviceId));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(requestFramesFromServer).toBe(3);
+
+    raw.destroy();
+  });
+
+  it('settles after the initial exchange instead of ping-ponging forever between two symmetric peers', async () => {
+    const aDeviceId = DeviceId.random();
+    const bDeviceId = DeviceId.random();
+    const debounceMs = 50;
+
+    const serverB = new DirectoryServer(bDeviceId, new ServiceRegistry(), debounceMs);
+    servers.push(serverB);
+    const portB = await serverB.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(serverB, 'connection');
+    const clientA = await DirectoryConnection.connect('127.0.0.1', portB, aDeviceId, new ServiceRegistry(), debounceMs);
+    connections.push(clientA);
+    const acceptedB = await acceptedPromise;
+    connections.push(acceptedB);
+
+    let aRequestCount = 0;
+    let bRequestCount = 0;
+    clientA.on('request', () => {
+      aRequestCount++;
+    });
+    acceptedB.on('request', () => {
+      bRequestCount++;
+    });
+
+    // Let everything settle well past the debounce window. Without the
+    // debounce guard, both counts would climb without bound — each side's
+    // reply looks like a fresh ask to the other, forever.
+    await new Promise((resolve) => setTimeout(resolve, debounceMs * 6));
+
+    expect(aRequestCount).toBeLessThanOrEqual(2);
+    expect(bRequestCount).toBeLessThanOrEqual(2);
+    expect(aRequestCount).toBeGreaterThanOrEqual(1);
+    expect(bRequestCount).toBeGreaterThanOrEqual(1);
   });
 
   it('replaces a peer\'s stale registry entries when a new session announces a different service set', async () => {

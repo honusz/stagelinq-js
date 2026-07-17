@@ -27,7 +27,7 @@ const DIRECTORY_SERVICE_NAME = 'Directory';
 interface DirectoryConnectionEvents extends EventMap {
   /** Fired once per announced service, as each one arrives. */
   service: [DirectoryServiceAnnouncement];
-  /** Fired when the peer asks us for our own service list — after it's already been auto-replied to. */
+  /** Fired when the peer asks us for our own service list — after it's usually already been auto-replied to (see `announceDebounceMs` on the class doc for the one case it isn't). */
   request: [DeviceId];
   /** Fired after a TimeAlive keepalive has already been auto-replied to — purely for visibility. */
   timeAlive: [TimeAlivePing];
@@ -58,17 +58,38 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
   private readonly ourDeviceId: DeviceId;
   private readonly registry: ServiceRegistry;
   private readonly announced = new Map<string, DirectoryServiceAnnouncement>();
+  private readonly announceDebounceMs: number;
   private hasResetRemoteRegistry = false;
+  private lastAnnouncedAt = -Infinity;
 
+  /**
+   * `announceDebounceMs` guards against a self-inflicted ping-pong: the
+   * wire has no way to tell "a peer is asking us for our list" apart from
+   * "a peer's reply to *our* request, which is prefixed by that exact
+   * same request shape" (see `announceServices`) — both are byte-
+   * identical. Two symmetric peers, each auto-replying to every
+   * request-shaped frame with its own request-shaped-prefixed reply,
+   * would otherwise volley that reply back and forth forever. Real
+   * devices don't seem to have this problem (they likely track "am I
+   * already mid-exchange" some other way), but this library's own two
+   * instances talking to each other would, absent this. A short
+   * time-based debounce breaks the loop without needing to solve the
+   * underlying ambiguity — an incoming request-shaped frame arriving
+   * within `announceDebounceMs` of our own last announce is treated as
+   * that announce's echo bouncing back, not a fresh ask; anything spaced
+   * further apart still gets a real reply.
+   */
   constructor(
     connection: FrameConnection<DirectoryMessage>,
     ourDeviceId: DeviceId,
     registry: ServiceRegistry = new ServiceRegistry(),
+    announceDebounceMs = 1000,
   ) {
     super();
     this.connection = connection;
     this.ourDeviceId = ourDeviceId;
     this.registry = registry;
+    this.announceDebounceMs = announceDebounceMs;
 
     this.connection.on('frame', (message) => {
       if (message.kind === 'announcement') {
@@ -81,7 +102,9 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
         this.emit('service', message.announcement);
       } else if (message.kind === 'request') {
         this.resetRemoteRegistryOnce(message.deviceId);
-        this.announceServices(this.registry.list(this.ourDeviceId));
+        if (Date.now() - this.lastAnnouncedAt >= this.announceDebounceMs) {
+          this.announceServices(this.registry.list(this.ourDeviceId));
+        }
         this.emit('request', message.deviceId);
       } else {
         this.connection.send(
@@ -114,8 +137,14 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
   }
 
-  /** Sends our own service list. Called automatically in reply to a peer's request; safe to call unprompted. */
+  /**
+   * Sends our own service list. Called automatically in reply to a
+   * peer's request (subject to `announceDebounceMs`, see the class doc);
+   * safe to call unprompted too. Records when this happened either way,
+   * since that's what the debounce is timed from.
+   */
   announceServices(services: readonly RegisteredService[]): void {
+    this.lastAnnouncedAt = Date.now();
     // Same wire shape as a request (type 0x02 + our id) — real captures
     // show a responder prefixing its announcements with exactly this.
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
@@ -155,9 +184,10 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     port: number,
     ourDeviceId: DeviceId,
     registry?: ServiceRegistry,
+    announceDebounceMs?: number,
   ): Promise<DirectoryConnection> {
     const raw = await FrameConnection.connect(host, port, decodeDirectoryMessage);
-    return new DirectoryConnection(raw, ourDeviceId, registry);
+    return new DirectoryConnection(raw, ourDeviceId, registry, announceDebounceMs);
   }
 }
 
@@ -179,11 +209,12 @@ export class DirectoryServer extends TypedEventEmitter<DirectoryServerEvents> {
   constructor(
     private readonly ourDeviceId: DeviceId,
     private readonly registry: ServiceRegistry = new ServiceRegistry(),
+    private readonly announceDebounceMs?: number,
   ) {
     super();
     this.server = new FrameServer<DirectoryMessage>(decodeDirectoryMessage);
     this.server.on('connection', (raw) => {
-      this.emit('connection', new DirectoryConnection(raw, this.ourDeviceId, this.registry));
+      this.emit('connection', new DirectoryConnection(raw, this.ourDeviceId, this.registry, this.announceDebounceMs));
     });
     this.server.on('error', (error) => this.emit('error', error));
   }
