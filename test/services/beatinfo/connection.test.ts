@@ -63,6 +63,20 @@ describe('BeatInfoConnection / BeatInfoServer (real TCP over loopback)', () => {
     expect(client.remoteDeviceId).toBeUndefined();
   });
 
+  it('populates remoteDeviceId immediately on the dialing side when the caller already knows it', async () => {
+    const server = new BeatInfoServer(DeviceId.random());
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const knownPeerDeviceId = DeviceId.random();
+    const acceptedPromise = waitForEvent<BeatInfoConnection>(server, 'connection');
+    const client = await BeatInfoConnection.connect('127.0.0.1', port, DeviceId.random(), knownPeerDeviceId);
+    connections.push(client);
+    connections.push(await acceptedPromise);
+
+    expect(client.remoteDeviceId?.equals(knownPeerDeviceId)).toBe(true);
+  });
+
   it('lets one side ask for beats and the other side stream them', async () => {
     const server = new BeatInfoServer(DeviceId.random());
     servers.push(server);

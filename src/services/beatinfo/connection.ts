@@ -41,9 +41,16 @@ export class BeatInfoConnection extends TypedEventEmitter<BeatInfoConnectionEven
   private readonly connection: FrameConnection<BeatInfoMessage>;
   private knownRemoteDeviceId: DeviceId | undefined;
 
-  constructor(connection: FrameConnection<BeatInfoMessage>) {
+  /**
+   * `remoteDeviceId` is only ever relevant here as a starting value for
+   * the *dialing* side (see the class doc): an accepted connection always
+   * learns it from the peer's own handshake instead, moments after this
+   * constructor runs, which overwrites whatever was passed in here.
+   */
+  constructor(connection: FrameConnection<BeatInfoMessage>, remoteDeviceId?: DeviceId) {
     super();
     this.connection = connection;
+    this.knownRemoteDeviceId = remoteDeviceId;
 
     this.connection.on('frame', (message) => {
       if (message.kind === 'connect') {
@@ -64,10 +71,10 @@ export class BeatInfoConnection extends TypedEventEmitter<BeatInfoConnectionEven
   }
 
   /**
-   * The peer's device id, learned from their opening handshake — only
-   * ever populated on an *accepted* connection, same as StateMap (the
-   * dialing side already knows its own id, and there's no handshake
-   * coming back the other way).
+   * The peer's device id — same rules as `StateMapConnection.remoteDeviceId`:
+   * learned from the peer's own handshake on an accepted connection, or
+   * only populated on a dialed connection if the caller already knew who
+   * they were dialing and passed it to `connect()`. Unset otherwise.
    */
   get remoteDeviceId(): DeviceId | undefined {
     return this.knownRemoteDeviceId;
@@ -92,11 +99,20 @@ export class BeatInfoConnection extends TypedEventEmitter<BeatInfoConnectionEven
    * Immediately sends the connection-opening handshake identifying
    * `ourDeviceId` — required on the dialing side; an accepting side never
    * sends one back.
+   *
+   * `remoteDeviceId` is optional, but worth passing whenever the caller
+   * already knows it — see `StateMapConnection.connect`'s doc comment for
+   * why (same reasoning applies here).
    */
-  static async connect(host: string, port: number, ourDeviceId: DeviceId): Promise<BeatInfoConnection> {
+  static async connect(
+    host: string,
+    port: number,
+    ourDeviceId: DeviceId,
+    remoteDeviceId?: DeviceId,
+  ): Promise<BeatInfoConnection> {
     const raw = await FrameConnection.connect(host, port, decodeBeatInfoMessage);
     raw.send(encodeBeatInfoConnect(ourDeviceId, raw.localPort ?? 0));
-    return new BeatInfoConnection(raw);
+    return new BeatInfoConnection(raw, remoteDeviceId);
   }
 }
 

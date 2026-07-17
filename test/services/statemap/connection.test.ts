@@ -61,6 +61,20 @@ describe('StateMapConnection / StateMapServer (real TCP over loopback)', () => {
     expect(client.remoteDeviceId).toBeUndefined();
   });
 
+  it('populates remoteDeviceId immediately on the dialing side when the caller already knows it', async () => {
+    const server = new StateMapServer(DeviceId.random());
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const knownPeerDeviceId = DeviceId.random();
+    const acceptedPromise = waitForEvent<StateMapConnection>(server, 'connection');
+    const client = await StateMapConnection.connect('127.0.0.1', port, DeviceId.random(), knownPeerDeviceId);
+    connections.push(client);
+    connections.push(await acceptedPromise);
+
+    expect(client.remoteDeviceId?.equals(knownPeerDeviceId)).toBe(true);
+  });
+
   it('lets a client request a state and the server answer it', async () => {
     const server = new StateMapServer(DeviceId.random());
     servers.push(server);

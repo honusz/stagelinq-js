@@ -50,9 +50,16 @@ export class StateMapConnection extends TypedEventEmitter<StateMapConnectionEven
   private readonly connection: FrameConnection<StateMapMessage>;
   private knownRemoteDeviceId: DeviceId | undefined;
 
-  constructor(connection: FrameConnection<StateMapMessage>) {
+  /**
+   * `remoteDeviceId` is only ever relevant here as a starting value for
+   * the *dialing* side (see the class doc): an accepted connection always
+   * learns it from the peer's own handshake instead, moments after this
+   * constructor runs, which overwrites whatever was passed in here.
+   */
+  constructor(connection: FrameConnection<StateMapMessage>, remoteDeviceId?: DeviceId) {
     super();
     this.connection = connection;
+    this.knownRemoteDeviceId = remoteDeviceId;
 
     this.connection.on('frame', (message) => {
       if (message.kind === 'connect') {
@@ -73,10 +80,13 @@ export class StateMapConnection extends TypedEventEmitter<StateMapConnectionEven
   }
 
   /**
-   * The peer's device id, learned from their opening handshake — only
-   * ever populated on an *accepted* connection (the dialing side already
-   * knows its own id; there's no equivalent handshake coming back the
-   * other way, matching what real captures show).
+   * The peer's device id. On an accepted connection, this is learned from
+   * their opening handshake — there's no equivalent handshake sent back
+   * to a connection we dialed ourselves, so on that side it's only ever
+   * populated if the caller already knew who they were dialing and passed
+   * it to `connect()` (which almost every real caller does: the address
+   * and port came from Discovery/Directory in the first place, and both
+   * carry the peer's deviceId right alongside them). Unset otherwise.
    */
   get remoteDeviceId(): DeviceId | undefined {
     return this.knownRemoteDeviceId;
@@ -112,11 +122,22 @@ export class StateMapConnection extends TypedEventEmitter<StateMapConnectionEven
    * Immediately sends the connection-opening handshake identifying
    * `ourDeviceId` — required on the dialing side (see the class doc and
    * `encodeStateMapConnect`); an accepting side never sends one back.
+   *
+   * `remoteDeviceId` is optional, but worth passing whenever the caller
+   * already knows it (typically true — see `remoteDeviceId`'s doc
+   * comment): there's no wire-level way for a dialed connection to learn
+   * it otherwise, so without this, `remoteDeviceId` would stay unset for
+   * the connection's entire lifetime.
    */
-  static async connect(host: string, port: number, ourDeviceId: DeviceId): Promise<StateMapConnection> {
+  static async connect(
+    host: string,
+    port: number,
+    ourDeviceId: DeviceId,
+    remoteDeviceId?: DeviceId,
+  ): Promise<StateMapConnection> {
     const raw = await FrameConnection.connect(host, port, decodeStateMapMessage);
     raw.send(encodeStateMapConnect(ourDeviceId, raw.localPort ?? 0));
-    return new StateMapConnection(raw);
+    return new StateMapConnection(raw, remoteDeviceId);
   }
 }
 

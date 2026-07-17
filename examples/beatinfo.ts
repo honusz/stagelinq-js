@@ -56,7 +56,7 @@ function watchBeatInfo(connection: BeatInfoConnection, label: string): void {
 }
 
 function watchPeerBeatInfo(peer: DiscoveryPeer, host: string, port: number, ourDeviceId: DeviceId): void {
-  BeatInfoConnection.connect(host, port, ourDeviceId)
+  BeatInfoConnection.connect(host, port, ourDeviceId, peer.deviceId)
     .then((connection) => watchBeatInfo(connection, peer.deviceName))
     .catch((error: unknown) => {
       console.error(`  BeatInfo connection to ${peer.deviceName} failed:`, error);

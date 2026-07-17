@@ -97,7 +97,7 @@ function watchStateMap(stateMap: StateMapConnection, label: string): void {
   console.log(`  Watching ${label}'s StateMap, subscribing to ${INTERESTING_STATES.length} states...`);
 
   stateMap.on('response', ({ name, json }) => {
-    console.log(`  <- [${label}] ${name} = ${formatValue(json)}`);
+    console.log(`  <- [${stateMap.remoteDeviceId}] ${name} = ${formatValue(json)}`);
   });
   stateMap.on('request', (name) => {
     console.log(`  Peer requested ${name} — we don't own any real state, rejecting.`);
@@ -114,7 +114,7 @@ function watchStateMap(stateMap: StateMapConnection, label: string): void {
 }
 
 function watchPeerStateMap(peer: DiscoveryPeer, host: string, port: number, ourDeviceId: DeviceId): void {
-  StateMapConnection.connect(host, port, ourDeviceId)
+  StateMapConnection.connect(host, port, ourDeviceId, peer.deviceId)
     .then((stateMap) => watchStateMap(stateMap, peer.deviceName))
     .catch((error: unknown) => {
       console.error(`  StateMap connection to ${peer.deviceName} failed:`, error);
