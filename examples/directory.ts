@@ -92,13 +92,33 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry:
   }
 }
 
-function handleAcceptedConnection(connection: DirectoryConnection): void {
+function handleAcceptedConnection(connection: DirectoryConnection, peersByDeviceId: ReadonlyMap<string, DiscoveryPeer>): void {
   console.log(`\nAccepted Directory connection from ${connection.remoteAddress ?? 'unknown'}`);
 
+  // Unlike inspectPeer's dial side, we don't know *who* this is until their
+  // first message reveals a deviceId — Discovery and this accepted TCP
+  // connection are two independent things that only get correlated here,
+  // by deviceId, after the fact. Without this, every service line below
+  // would print with only a raw deviceId, never the friendly name/software
+  // the dial side gets for free.
+  let identified = false;
+  const identify = (deviceId: DeviceId): void => {
+    if (identified) return;
+    identified = true;
+    const peer = peersByDeviceId.get(deviceId.toUuid());
+    console.log(
+      peer
+        ? `  Identified as ${peer.deviceName} (${deviceId.toUuid()}) — ${peer.softwareName} ${peer.softwareVersion}`
+        : `  Identified as ${deviceId.toUuid()} (not seen via Discovery yet)`,
+    );
+  };
+
   connection.on('service', (service) => {
+    identify(service.deviceId);
     console.log(`  <- ${service.serviceName} @ port ${service.port} (from ${service.deviceId.toUuid()})`);
   });
   connection.on('request', (deviceId) => {
+    identify(deviceId);
     console.log(`  Peer requested our service list (deviceId: ${deviceId.toUuid()})`);
   });
   // connection.on('timeAlive', (ping) => {
@@ -122,8 +142,9 @@ async function main(): Promise<void> {
   // service list. Directory registers itself the same way any future
   // service (StateMap, FileTransfer, BeatInfo, ...) will.
   const registry = new ServiceRegistry();
+  const peersByDeviceId = new Map<string, DiscoveryPeer>();
   const directoryServer = new DirectoryServer(config.deviceId, registry);
-  directoryServer.on('connection', handleAcceptedConnection);
+  directoryServer.on('connection', (connection) => handleAcceptedConnection(connection, peersByDeviceId));
   directoryServer.on('error', (error) => console.error('DirectoryServer error:', error));
 
   const directoryPort = await directoryServer.listen(0);
@@ -159,8 +180,15 @@ async function main(): Promise<void> {
       console.log(`\n${peer.deviceName} (${key}) left the network, forgetting its services.`);
       registry.unregisterDevice(peer.deviceId);
       seen.delete(key);
+      peersByDeviceId.delete(key);
       return;
     }
+
+    // Kept independently of `seen`/`pending` below (which only fire once
+    // per peer, to drive dialing) — this map just needs to always reflect
+    // whoever's currently on the network, so handleAcceptedConnection can
+    // look a peer up by deviceId no matter when their connection arrives.
+    peersByDeviceId.set(key, peer);
 
     if (seen.has(key)) return;
     seen.add(key);

@@ -27,7 +27,7 @@ const DIRECTORY_SERVICE_NAME = 'Directory';
 interface DirectoryConnectionEvents extends EventMap {
   /** Fired once per announced service, as each one arrives. */
   service: [DirectoryServiceAnnouncement];
-  /** Fired when the peer asks us for our own service list — after it's usually already been auto-replied to (see `announceDebounceMs` on the class doc for the one case it isn't). */
+  /** Fired when the peer's bare self-introduction frame arrives — after it's usually already been auto-replied to with our own self-intro + service list (see `announceDebounceMs` on the class doc for the one case it isn't). */
   request: [DeviceId];
   /** Fired after a TimeAlive keepalive has already been auto-replied to — purely for visibility. */
   timeAlive: [TimeAlivePing];
@@ -39,11 +39,16 @@ interface DirectoryConnectionEvents extends EventMap {
  * One live Directory exchange with a peer — the single place all of
  * Directory's protocol behavior lives, regardless of whether the
  * underlying connection was dialed out or accepted. There is no
- * client/server split in here: on construction this always asks the peer
- * for its service list, and it always stands ready to answer if the peer
- * asks back, replying with whatever `registry` currently holds. Same
- * treatment as TimeAlive keepalives already got — nothing outside this
- * class has to know or care which side initiated the TCP connection.
+ * client/server split in here: on construction this always sends our own
+ * bare self-introduction (proactively, before we've heard anything from
+ * the peer), and it always stands ready to reply in kind — our own
+ * self-intro plus whatever `registry` currently holds — the moment the
+ * peer's self-intro arrives. Those are the same frame shape used two
+ * ways, not a request/response pair (see `encodeDirectoryRequest`'s doc
+ * comment) — this class doesn't distinguish "asking" from "answering" any
+ * more than the wire format does. Same treatment as TimeAlive keepalives
+ * already got — nothing outside this class has to know or care which
+ * side initiated the TCP connection.
  * `FrameConnection.connect`/`FrameServer` (dial vs accept) stay
  * transport-only; this is the template for how every other service
  * (StateMap, FileTransfer, BeatInfo, ...) should be structured too.
@@ -63,21 +68,26 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
   private lastAnnouncedAt = -Infinity;
 
   /**
-   * `announceDebounceMs` guards against a self-inflicted ping-pong: the
-   * wire has no way to tell "a peer is asking us for our list" apart from
-   * "a peer's reply to *our* request, which is prefixed by that exact
-   * same request shape" (see `announceServices`) — both are byte-
-   * identical. Two symmetric peers, each auto-replying to every
-   * request-shaped frame with its own request-shaped-prefixed reply,
-   * would otherwise volley that reply back and forth forever. Real
-   * devices don't seem to have this problem (they likely track "am I
-   * already mid-exchange" some other way), but this library's own two
-   * instances talking to each other would, absent this. A short
-   * time-based debounce breaks the loop without needing to solve the
-   * underlying ambiguity — an incoming request-shaped frame arriving
+   * `announceDebounceMs` guards against a self-inflicted ping-pong. There
+   * is no separate "request" message at the wire level — a bare
+   * self-introduction frame (see `encodeDirectoryRequest`'s doc comment)
+   * is sent both proactively, by whoever dials, and reactively, leading
+   * in whoever's reply (see `announceServices`). Those two uses are
+   * byte-identical, so a peer has no way to tell "this is a fresh ask"
+   * apart from "this is the self-intro leading in your own reply to what
+   * I just sent you." Two symmetric peers, each reactively replying (with
+   * its own self-intro + announcements) to every self-intro-shaped frame
+   * it sees, would otherwise volley genuine replies back and forth
+   * forever — each one's reply looks exactly like a fresh ask to the
+   * other. Real devices don't seem to have this problem (their dialer and
+   * acceptor roles appear to run different code paths entirely, rather
+   * than reacting symmetrically the way this class does), but this
+   * library's own two instances talking to each other would, absent
+   * this. A short time-based debounce breaks the loop without needing to
+   * solve the underlying ambiguity — a self-intro-shaped frame arriving
    * within `announceDebounceMs` of our own last announce is treated as
-   * that announce's echo bouncing back, not a fresh ask; anything spaced
-   * further apart still gets a real reply.
+   * the other side's reply to that announce, not a fresh ask; anything
+   * spaced further apart still gets a real reply.
    */
   constructor(
     connection: FrameConnection<DirectoryMessage>,
@@ -132,16 +142,25 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     return this.connection.remoteAddress;
   }
 
-  /** Asks the peer for its service list. Called automatically on construction; safe to call again. */
+  /**
+   * Sends our bare self-introduction — the proactive half of the one
+   * frame shape this protocol has (see `encodeDirectoryRequest`'s doc
+   * comment); this is what makes a peer that hasn't heard from us yet
+   * treat it as "they want my list" and reply. Called automatically on
+   * construction; safe to call again.
+   */
   requestServices(): void {
     this.connection.send(encodeDirectoryRequest(this.ourDeviceId));
   }
 
   /**
-   * Sends our own service list. Called automatically in reply to a
-   * peer's request (subject to `announceDebounceMs`, see the class doc);
-   * safe to call unprompted too. Records when this happened either way,
-   * since that's what the debounce is timed from.
+   * Sends our own self-introduction followed by our service list (the
+   * reactive half of the same frame shape `requestServices` sends
+   * proactively — see `encodeDirectoryRequest`'s doc comment). Called
+   * automatically in reply to a peer's self-intro (subject to
+   * `announceDebounceMs`, see the class doc); safe to call unprompted
+   * too. Records when this happened either way, since that's what the
+   * debounce is timed from.
    */
   announceServices(services: readonly RegisteredService[]): void {
     this.lastAnnouncedAt = Date.now();

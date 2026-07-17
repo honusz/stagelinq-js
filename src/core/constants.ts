@@ -16,7 +16,14 @@ export type ConnectionType = (typeof ConnectionType)[keyof typeof ConnectionType
 
 /** Message type tags used in service-request/announcement frames. */
 export const MessageType = {
-  /** Requests a peer's service list; also prefixes that peer's reply. */
+  /**
+   * A bare self-introduction (deviceId only, no service entries) — the
+   * same frame shape whether it's whoever dialed announcing themselves
+   * first, or whoever's dialed leading in their own reply with it. See
+   * `encodeDirectoryRequest`'s doc comment for the full picture; there
+   * isn't a real request/response pair at the wire level, just this one
+   * shape used proactively or reactively.
+   */
   ServicesRequest: 0x00000002,
   /** Announces a single service, in a services response or a subscribe. */
   ServiceAnnouncement: 0x00000000,

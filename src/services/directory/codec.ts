@@ -44,12 +44,36 @@ export type DirectoryMessage =
   | { kind: 'announcement'; announcement: DirectoryServiceAnnouncement }
   | { kind: 'timeAlive'; ping: TimeAlivePing };
 
-/** The opening frame a Directory client sends to request a peer's service list. */
+/**
+ * A bare self-introduction: "here's my deviceId." There's no separate
+ * "ask" message in this protocol — this is the exact same frame shape
+ * every participant sends, either proactively (whoever dials, immediately
+ * on connecting, before they have anything to reply with yet) or
+ * reactively (whoever's dialed, once they see the dialer's frame arrive,
+ * as the lead-in to their own reply — see `encodeServiceAnnouncement`,
+ * sent right after this with zero or more entries, however many services
+ * they actually have). Decoded as `kind: 'request'` because on the
+ * receiving end, seeing this arrive unprompted (nothing sent yet on this
+ * connection) is indistinguishable from "a peer wants my list" — but
+ * structurally it's just self-introduction, performed by whoever moves
+ * first, not a distinct ask/answer message pair. Confirmed against real
+ * SC6000-to-SC6000 traffic: the dialer's copy carries zero services
+ * (naturally — it hasn't been asked anything at this point), and the
+ * dialed side's reply-in-kind can also be entirely empty if it has
+ * nothing to report, rather than every peer answering with a full list.
+ */
 export function encodeDirectoryRequest(deviceId: DeviceId): Buffer {
   return new ByteWriter().writeUInt32(MessageType.ServicesRequest).writeBytes(deviceId.toBuffer()).toBuffer();
 }
 
-/** One `ServiceAnnouncement` entry, as sent by a Directory responder. */
+/**
+ * One `ServiceAnnouncement` entry: one service being reported. Sent zero
+ * or more times right after a self-introduction frame ({@link
+ * encodeDirectoryRequest}) — that pairing (intro + N entries, N possibly
+ * zero) is the whole of what either a proactive self-intro or a reactive
+ * reply looks like on the wire; there's no separately-shaped "reply"
+ * message.
+ */
 export function encodeServiceAnnouncement(announcement: DirectoryServiceAnnouncement): Buffer {
   return new ByteWriter()
     .writeUInt32(MessageType.ServiceAnnouncement)
