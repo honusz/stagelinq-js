@@ -55,6 +55,19 @@ interface DirectoryConnectionEvents extends EventMap {
  * to react as they arrive instead of assuming a fixed count or waiting
  * for the connection to close (Directory connections stay open
  * indefinitely — see `timeAlive`).
+ *
+ * Important asymmetry, confirmed against real SC6000-to-SC6000 traffic:
+ * this class always sends a self-intro AND always stands ready to reply,
+ * regardless of which side dialed — but that's *our* behavior, not a
+ * property of the wire format. A real dialer only ever sends its own bare
+ * self-intro (zero services attached) and never follows up with its own
+ * list, no matter what the accepting side sends it afterward. So on an
+ * *accepted* connection, `services`/`service` will only ever reflect
+ * something if the peer's own implementation happens to reply anyway —
+ * for a real device playing the dialer role, it won't. There is no way to
+ * learn a specific peer's services except by being the one who dials
+ * them; accepting their connection alone is not sufficient, however long
+ * you wait.
  */
 export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEvents> {
   private readonly connection: FrameConnection<DirectoryMessage>;

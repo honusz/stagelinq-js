@@ -12,6 +12,17 @@
  * so there's no reason to dial, and no reason to block waiting for one
  * either; it just logs the expectation and returns.
  *
+ * That passive case also means we will never learn *that* peer's own
+ * service list, by design, not as a bug: confirmed against real
+ * SC6000-to-SC6000 traffic, a real dialer only ever sends a bare
+ * self-intro and never follows up with its own services, however long
+ * the accepted connection is kept open (see `DirectoryConnection`'s class
+ * doc for the full explanation). The only way to learn a specific peer's
+ * services is to be the one who dials them — which is exactly why this
+ * script still dials out to every peer `ourDeviceId.initiatesConnectionTo`
+ * says we're allowed to, but has no equivalent path for peers on the
+ * other side of that check.
+ *
  *   pnpm example:directory
  *
  * Startup order matters: we don't advertise our real Directory port to
@@ -61,9 +72,14 @@ async function inspectPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId, registry:
   // listener (`handleAcceptedConnection`, wired up once in `main()`) —
   // whenever that happens, before or after this check runs. We don't use
   // the resulting connection for anything in that case, so there's
-  // nothing to dial and nothing to wait for either.
+  // nothing to dial and nothing to wait for either — and, per
+  // DirectoryConnection's class doc, no amount of waiting would surface
+  // this peer's services anyway, since a real dialer never sends its own
+  // list. If we want to know what this peer offers, dialing it ourselves
+  // (ignoring the convention) is the only way; this script doesn't do
+  // that today.
   if (!ourDeviceId.initiatesConnectionTo(peer.deviceId)) {
-    console.log(`  (expecting ${peer.deviceName} to dial us, per DeviceId — handleAcceptedConnection covers it whenever it does)`);
+    console.log(`  (expecting ${peer.deviceName} to dial us, per DeviceId — we won't learn its services this way, see DirectoryConnection's class doc)`);
     return;
   }
 
