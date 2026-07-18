@@ -43,6 +43,14 @@ test/
   services/
 ```
 
+## Protocol notes
+
+Wire-format facts that are shared across more than one service (the
+DeviceId dial convention, the self-announcement frame shape Directory and
+every other service's connect handshake reuse, TimeAlive semantics) are
+collected in [`docs/PROTOCOL.md`](docs/PROTOCOL.md) rather than repeated
+independently in each service's code.
+
 ## Development
 
 ```

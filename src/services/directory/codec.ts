@@ -20,7 +20,9 @@ export interface DirectoryServiceAnnouncement extends RegisteredService {
 
 /**
  * A keepalive multiplexed onto an open Directory connection (not a
- * separate service — see {@link MessageType.TimeAlive}).
+ * separate service — see {@link MessageType.TimeAlive}, and
+ * `docs/PROTOCOL.md`'s "TimeAlive keepalive" section for the full
+ * derivation of the fields below).
  *
  * `subjectId` is the device this message is "about": on an unsolicited
  * ping it's the sender introducing itself (and `senderId` is the
@@ -29,11 +31,7 @@ export interface DirectoryServiceAnnouncement extends RegisteredService {
  * the replier's own id. `value` is kept as raw bytes rather than
  * interpreted as a specific number — real traffic suggests it may be a
  * little-endian counter (endianness inconsistent with the rest of this
- * protocol, which is why it isn't decoded as one). A real SC6000-to-SC6000
- * capture confirmed the reply echoes the ping's `value` back unchanged,
- * rather than zeroing it — an earlier version of this library zeroed the
- * reply and that also worked in practice, but echoing matches what real
- * devices actually do.
+ * protocol), and a reply must echo it back unchanged rather than zero it.
  */
 export interface TimeAlivePing {
   subjectId: DeviceId;
@@ -49,21 +47,15 @@ export type DirectoryMessage =
 
 /**
  * A bare self-introduction: "here's my deviceId." There's no separate
- * "ask" message in this protocol — this is the exact same frame shape
- * every participant sends, either proactively (whoever dials, immediately
- * on connecting, before they have anything to reply with yet) or
- * reactively (whoever's dialed, once they see the dialer's frame arrive,
+ * "ask" message in this protocol — see `docs/PROTOCOL.md`'s "There is no
+ * request/response pair" section for the full derivation. In short: this
+ * exact frame shape is sent either proactively (whoever dials, before
+ * they have anything to reply with) or reactively (whoever's dialed,
  * as the lead-in to their own reply — see `encodeServiceAnnouncement`,
- * sent right after this with zero or more entries, however many services
- * they actually have). Decoded as `kind: 'request'` because on the
- * receiving end, seeing this arrive unprompted (nothing sent yet on this
- * connection) is indistinguishable from "a peer wants my list" — but
- * structurally it's just self-introduction, performed by whoever moves
- * first, not a distinct ask/answer message pair. Confirmed against real
- * SC6000-to-SC6000 traffic: the dialer's copy carries zero services
- * (naturally — it hasn't been asked anything at this point), and the
- * dialed side's reply-in-kind can also be entirely empty if it has
- * nothing to report, rather than every peer answering with a full list.
+ * sent right after with zero or more entries). Decoded as `kind:
+ * 'request'` because on the receiving end, seeing it arrive unprompted is
+ * indistinguishable from "a peer wants my list" — but it's really just
+ * self-introduction, performed by whoever moves first.
  */
 export function encodeDirectoryRequest(deviceId: DeviceId): Buffer {
   return new ByteWriter().writeUInt32(MessageType.ServicesRequest).writeBytes(deviceId.toBuffer()).toBuffer();
@@ -72,10 +64,8 @@ export function encodeDirectoryRequest(deviceId: DeviceId): Buffer {
 /**
  * One `ServiceAnnouncement` entry: one service being reported. Sent zero
  * or more times right after a self-introduction frame ({@link
- * encodeDirectoryRequest}) — that pairing (intro + N entries, N possibly
- * zero) is the whole of what either a proactive self-intro or a reactive
- * reply looks like on the wire; there's no separately-shaped "reply"
- * message.
+ * encodeDirectoryRequest}) — see that doc comment, or `docs/PROTOCOL.md`,
+ * for why there's no separately-shaped "reply" message.
  */
 export function encodeServiceAnnouncement(announcement: DirectoryServiceAnnouncement): Buffer {
   return new ByteWriter()

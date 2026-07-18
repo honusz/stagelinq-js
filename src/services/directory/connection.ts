@@ -42,32 +42,21 @@ interface DirectoryConnectionEvents extends EventMap {
  * the peer), and it always stands ready to reply in kind — our own
  * self-intro plus whatever `registry` currently holds — the moment the
  * peer's self-intro arrives. Those are the same frame shape used two
- * ways, not a request/response pair (see `encodeDirectoryRequest`'s doc
- * comment) — this class doesn't distinguish "asking" from "answering" any
- * more than the wire format does. Same treatment as TimeAlive keepalives
- * already got — nothing outside this class has to know or care which
- * side initiated the TCP connection.
- * `FrameConnection.connect`/`FrameServer` (dial vs accept) stay
- * transport-only; this is the template for how every other service
- * (StateMap, FileTransfer, BeatInfo, ...) should be structured too.
+ * ways, not a request/response pair — see `docs/PROTOCOL.md` ("There is
+ * no request/response pair") for the full derivation, including the
+ * confirmed, load-bearing consequence: a peer's services can only ever be
+ * learned by dialing them, never by accepting their connection, however
+ * long it's kept open. Same treatment as TimeAlive keepalives already
+ * got — nothing outside this class has to know or care which side
+ * initiated the TCP connection. `FrameConnection.connect`/`FrameServer`
+ * (dial vs accept) stay transport-only; this is the template for how
+ * every other service (StateMap, FileTransfer, BeatInfo, ...) should be
+ * structured too.
  *
  * `services` reflects everything announced so far; listen for `service`
  * to react as they arrive instead of assuming a fixed count or waiting
  * for the connection to close (Directory connections stay open
  * indefinitely — see `timeAlive`).
- *
- * Important asymmetry, confirmed against real SC6000-to-SC6000 traffic:
- * this class always sends a self-intro AND always stands ready to reply,
- * regardless of which side dialed — but that's *our* behavior, not a
- * property of the wire format. A real dialer only ever sends its own bare
- * self-intro (zero services attached) and never follows up with its own
- * list, no matter what the accepting side sends it afterward. So on an
- * *accepted* connection, `services`/`service` will only ever reflect
- * something if the peer's own implementation happens to reply anyway —
- * for a real device playing the dialer role, it won't. There is no way to
- * learn a specific peer's services except by being the one who dials
- * them; accepting their connection alone is not sufficient, however long
- * you wait.
  */
 export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEvents> {
   private readonly connection: FrameConnection<DirectoryMessage>;
@@ -79,25 +68,21 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
   private lastAnnouncedAt = -Infinity;
 
   /**
-   * `announceDebounceMs` guards against a self-inflicted ping-pong. There
-   * is no separate "request" message at the wire level — a bare
-   * self-introduction frame (see `encodeDirectoryRequest`'s doc comment)
-   * is sent both proactively, by whoever dials, and reactively, leading
-   * in whoever's reply (see `announceServices`). Those two uses are
-   * byte-identical, so a peer has no way to tell "this is a fresh ask"
-   * apart from "this is the self-intro leading in your own reply to what
-   * I just sent you." Two symmetric peers, each reactively replying (with
-   * its own self-intro + announcements) to every self-intro-shaped frame
-   * it sees, would otherwise volley genuine replies back and forth
-   * forever — each one's reply looks exactly like a fresh ask to the
-   * other. Real devices don't seem to have this problem (their dialer and
-   * acceptor roles appear to run different code paths entirely, rather
-   * than reacting symmetrically the way this class does), but this
-   * library's own two instances talking to each other would, absent
-   * this. A short time-based debounce breaks the loop without needing to
-   * solve the underlying ambiguity — a self-intro-shaped frame arriving
-   * within `announceDebounceMs` of our own last announce is treated as
-   * the other side's reply to that announce, not a fresh ask; anything
+   * `announceDebounceMs` guards against a self-inflicted ping-pong: a
+   * self-intro-shaped frame is byte-identical whether it's a fresh ask or
+   * the lead-in to a reply (see `docs/PROTOCOL.md`), so a peer has no
+   * wire-level way to tell them apart. Two symmetric peers, each
+   * reactively replying to every self-intro-shaped frame it sees, would
+   * otherwise volley genuine replies back and forth forever — each one's
+   * reply looks exactly like a fresh ask to the other. Real devices don't
+   * seem to have this problem (their dialer and acceptor roles appear to
+   * run different code paths entirely, rather than reacting symmetrically
+   * the way this class does), but this library's own two instances
+   * talking to each other would, absent this. A short time-based
+   * debounce breaks the loop without needing to solve the underlying
+   * ambiguity — a self-intro-shaped frame arriving within
+   * `announceDebounceMs` of our own last announce is treated as the other
+   * side's reply to that announce, not a fresh ask; anything
    * spaced further apart still gets a real reply.
    */
   constructor(

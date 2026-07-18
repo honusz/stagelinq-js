@@ -24,16 +24,14 @@ export type BeatInfoMessage =
 
 /**
  * The message whoever *dials* a BeatInfo connection sends first, before
- * anything else, identifying themselves. Byte-for-byte identical to
- * Directory's `ServiceAnnouncement` shape and to StateMap's own connect
- * handshake (`MessageType.ServiceAnnouncement` + deviceId + network-string
- * service name + a uint16) — see `statemap/codec.ts` for the full history
- * of how this shape was reverse-engineered. Only the dialing side sends
- * this.
+ * anything else, identifying themselves — the same shape Directory's
+ * `ServiceAnnouncement` and StateMap's own connect handshake use. See
+ * `docs/PROTOCOL.md`'s "Per-service connect handshake" section for the
+ * shared shape and field meanings. Only the dialing side sends this.
  */
 export function encodeBeatInfoConnect(deviceId: DeviceId, port: number): Buffer {
   return new ByteWriter()
-    .writeUInt32(0) // MessageType.ServiceAnnouncement, duplicated here rather than importing Directory's — see architecture note in statemap/connection.ts
+    .writeUInt32(0) // MessageType.ServiceAnnouncement, duplicated here rather than importing Directory's — see docs/PROTOCOL.md ("Why this is duplicated in code")
     .writeBytes(deviceId.toBuffer())
     .writeNetworkString(SERVICE_NAME)
     .writeUInt16(port)

@@ -48,25 +48,18 @@ export type StateMapMessage =
 
 /**
  * The message whoever *dials* a StateMap connection sends first, before
- * anything else, identifying themselves. Byte-for-byte identical to
- * Directory's own `ServiceAnnouncement` shape (`MessageType.
- * ServiceAnnouncement` + deviceId + network-string service name + a
- * uint16) — not StateMap's usual length-prefixed `"smaa"` framing at all.
- * Only the dialing side sends this; an accepting side has no need to (it
- * already knows what service it's running), which is exactly why this
- * lives in `encode`/`tryDecodeConnectHandshake` rather than in the normal
- * request/response path.
- *
- * `port` is real observed data (a captured player sent its own connecting
- * socket's ephemeral port here, and so did a captured BeatInfo connection
- * from the same peer) but doesn't appear to mean anything a receiver acts
- * on — there's no listening port to meaningfully report on the dialing
- * side. This mirrors that observed behavior rather than asserting meaning
- * for it.
+ * anything else, identifying themselves — not StateMap's usual
+ * length-prefixed `"smaa"` framing at all. See `docs/PROTOCOL.md`'s
+ * "Per-service connect handshake" section for the shared shape and why
+ * `port` (a real, observed field) doesn't mean anything a receiver acts
+ * on. Only the dialing side sends this; an accepting side has no need to
+ * (it already knows what service it's running), which is exactly why
+ * this lives in `encode`/`tryDecodeConnectHandshake` rather than in the
+ * normal request/response path.
  */
 export function encodeStateMapConnect(deviceId: DeviceId, port: number): Buffer {
   return new ByteWriter()
-    .writeUInt32(0) // MessageType.ServiceAnnouncement, duplicated here rather than importing Directory's — see architecture note in connection.ts
+    .writeUInt32(0) // MessageType.ServiceAnnouncement, duplicated here rather than importing Directory's — see docs/PROTOCOL.md ("Why this is duplicated in code")
     .writeBytes(deviceId.toBuffer())
     .writeNetworkString(SERVICE_NAME)
     .writeUInt16(port)
