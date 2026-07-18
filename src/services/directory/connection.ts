@@ -12,8 +12,6 @@ import { FrameConnection, FrameServer } from '../../core/frame-connection.js';
 import { ServiceRegistry, type RegisteredService } from '../../core/service-registry.js';
 import { TypedEventEmitter, type EventMap } from '../../core/typed-emitter.js';
 
-const ZERO_TIME_ALIVE_VALUE = Buffer.alloc(8);
-
 /**
  * Directory listing itself (with its own port) in its own service list is
  * redundant but harmless — some real devices do it — and it's useful here
@@ -121,7 +119,7 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
           encodeTimeAlivePing({
             subjectId: message.ping.subjectId,
             senderId: this.ourDeviceId,
-            value: ZERO_TIME_ALIVE_VALUE,
+            value: message.ping.value,
           }),
         );
         this.emit('timeAlive', message.ping);

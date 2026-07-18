@@ -31,8 +31,9 @@ export const MessageType = {
    * A fixed-size keepalive multiplexed onto an open Directory connection —
    * not a separate service. Carries a device id introducing/echoing a
    * peer plus an 8-byte value of uncertain meaning (possibly an uptime or
-   * tick counter); a reply with that value zeroed appears sufficient to
-   * keep the connection alive (observed: the mixer closes the connection
+   * tick counter); real devices echo that value back unchanged in their
+   * reply (confirmed via capture) — a reply is required to keep the
+   * connection alive either way (observed: the mixer closes the connection
    * without one).
    */
   TimeAlive: 0x00000001,

@@ -117,7 +117,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     expect(closed).toBe(false);
   });
 
-  it('auto-replies to a TimeAlive ping with the value zeroed and its own id as sender', async () => {
+  it('auto-replies to a TimeAlive ping with the value echoed back and its own id as sender', async () => {
     const serverDeviceId = DeviceId.random();
     const server = new DirectoryServer(serverDeviceId);
     servers.push(server);
@@ -152,7 +152,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
 
     expect(reply.ping.subjectId.equals(pingerId)).toBe(true); // echoed back
     expect(reply.ping.senderId.equals(serverDeviceId)).toBe(true); // replier's own id
-    expect(reply.ping.value).toEqual(Buffer.alloc(8)); // zeroed
+    expect(reply.ping.value).toEqual(Buffer.alloc(8, 0x01)); // echoed back, not zeroed
 
     raw.destroy();
   });

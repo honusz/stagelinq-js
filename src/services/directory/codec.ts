@@ -29,8 +29,11 @@ export interface DirectoryServiceAnnouncement extends RegisteredService {
  * the replier's own id. `value` is kept as raw bytes rather than
  * interpreted as a specific number — real traffic suggests it may be a
  * little-endian counter (endianness inconsistent with the rest of this
- * protocol, which is why it isn't decoded as one), but a reply with it
- * zeroed has been sufficient in practice.
+ * protocol, which is why it isn't decoded as one). A real SC6000-to-SC6000
+ * capture confirmed the reply echoes the ping's `value` back unchanged,
+ * rather than zeroing it — an earlier version of this library zeroed the
+ * reply and that also worked in practice, but echoing matches what real
+ * devices actually do.
  */
 export interface TimeAlivePing {
   subjectId: DeviceId;
