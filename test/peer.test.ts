@@ -1,0 +1,214 @@
+import net from 'node:net';
+import dgram from 'node:dgram';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Peer } from '../src/peer.js';
+import { DeviceId } from '../src/core/device-id.js';
+import { ConnectionType } from '../src/core/constants.js';
+import { encodeDiscoveryFrame } from '../src/core/discovery.js';
+import { StateMapServer, type StateMapConnection } from '../src/services/statemap/index.js';
+
+function waitForEvent<T>(
+  emitter: { once(event: string, listener: (arg: T) => void): unknown },
+  event: string,
+): Promise<T> {
+  return new Promise((resolve) => emitter.once(event, resolve));
+}
+
+/** Like waitForEvent, but keeps listening until `predicate` matches — Directory announces itself as a service too, so a plain "first event" wait can resolve on the wrong one. */
+function waitForMatchingEvent<T>(
+  emitter: { on(event: string, listener: (arg: T) => void): unknown; off(event: string, listener: (arg: T) => void): unknown },
+  event: string,
+  predicate: (arg: T) => boolean,
+): Promise<T> {
+  return new Promise((resolve) => {
+    const listener = (arg: T): void => {
+      if (!predicate(arg)) return;
+      emitter.off(event, listener);
+      resolve(arg);
+    };
+    emitter.on(event, listener);
+  });
+}
+
+/** Two of these, given matching port/destinationPort pairs, can hear each other over loopback without touching the real network. */
+function discoveryOptionsFor(ownPort: number, otherPort: number): { port: number; destinationPort: number; broadcastAddress: string; announceIntervalMs: number } {
+  return { port: ownPort, destinationPort: otherPort, broadcastAddress: '127.0.0.1', announceIntervalMs: 20 };
+}
+
+function testConfig(deviceName: string): { deviceId: DeviceId; deviceName: string; softwareName: string; softwareVersion: string } {
+  return { deviceId: DeviceId.random(), deviceName, softwareName: 'test', softwareVersion: '0.0.0' };
+}
+
+describe('Peer', () => {
+  const peers: Peer[] = [];
+
+  afterEach(async () => {
+    await Promise.all(peers.map((p) => p.stop()));
+    peers.length = 0;
+  });
+
+  function makePeer(port: number, otherPort: number, options: ConstructorParameters<typeof Peer>[0] = {}): Peer {
+    const peer = new Peer({
+      warmupMs: 50,
+      discoveryOptions: discoveryOptionsFor(port, otherPort),
+      ...options,
+    });
+    peers.push(peer);
+    return peer;
+  }
+
+  it('dials the peer with the numerically higher DeviceId and receives its advertised services', async () => {
+    const lowConfig = testConfig('low');
+    const highConfig = testConfig('high');
+    // Force the pairing regardless of what DeviceId.random() happened to generate.
+    const [lower, higher] =
+      DeviceId.compare(lowConfig.deviceId, highConfig.deviceId) < 0 ? [lowConfig, highConfig] : [highConfig, lowConfig];
+
+    const dialer = makePeer(52001, 52002, { config: lower });
+    const acceptor = makePeer(52002, 52001, { config: higher });
+
+    const acceptorStateMap = new StateMapServer(acceptor.config.deviceId, acceptor.registry);
+    const acceptedConnections: StateMapConnection[] = [];
+    acceptorStateMap.on('connection', (c) => acceptedConnections.push(c));
+    acceptor.addServer(acceptorStateMap);
+
+    const dialerFound = waitForEvent<{ peer: { deviceId: DeviceId }; willDial: boolean }>(dialer, 'peerFound');
+    const acceptorFound = waitForEvent<{ peer: { deviceId: DeviceId }; willDial: boolean }>(acceptor, 'peerFound');
+    // Directory announces itself as a service too (see DirectoryServer's
+    // own doc comment), so the first serviceAvailable event isn't
+    // necessarily StateMap's.
+    const serviceAvailable = waitForMatchingEvent<{ serviceName: string; port: number }>(
+      dialer,
+      'serviceAvailable',
+      (s) => s.serviceName === 'StateMap',
+    );
+
+    await acceptor.start();
+    await dialer.start();
+
+    const [dialerSeen, acceptorSeen, service] = await Promise.all([dialerFound, acceptorFound, serviceAvailable]);
+
+    expect(dialerSeen.willDial).toBe(true);
+    expect(dialerSeen.peer.deviceId.equals(higher.deviceId)).toBe(true);
+    expect(acceptorSeen.willDial).toBe(false);
+    expect(acceptorSeen.peer.deviceId.equals(lower.deviceId)).toBe(true);
+
+    expect(service.serviceName).toBe('StateMap');
+    expect(typeof service.port).toBe('number');
+  });
+
+  it('respects a custom shouldDialPeer override instead of the DeviceId convention', async () => {
+    const a = testConfig('a');
+    const b = testConfig('b');
+
+    // Whichever way the convention would normally decide, force it off.
+    const dialer = makePeer(52011, 52012, { config: a, shouldDialPeer: () => false });
+    const other = makePeer(52012, 52011, { config: b });
+
+    const dialerFound = waitForEvent<{ willDial: boolean }>(dialer, 'peerFound');
+    let directoryConnected = false;
+    dialer.on('directoryConnected', () => {
+      directoryConnected = true;
+    });
+
+    await other.start();
+    await dialer.start();
+
+    const found = await dialerFound;
+    expect(found.willDial).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(directoryConnected).toBe(false);
+  });
+
+  it('fires peerLeft and removes the peer from the registry once it announces it is leaving', async () => {
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    const dialer = makePeer(52021, 52022, { config: lower });
+    const acceptor = makePeer(52022, 52021, { config: higher });
+
+    // Wait for the registry to actually be populated (directoryConnected
+    // fires as soon as the TCP connection is up, before any announcement
+    // has necessarily arrived) — Directory announcing itself is the
+    // signal that the exchange has actually happened.
+    const directoryAnnounced = waitForMatchingEvent<{ serviceName: string }>(
+      dialer,
+      'serviceAvailable',
+      (s) => s.serviceName === 'Directory',
+    );
+    await acceptor.start();
+    await dialer.start();
+    await directoryAnnounced;
+
+    expect(dialer.registry.has(higher.deviceId, 'Directory')).toBe(true);
+
+    // Sending the exit frame is all this test cares about — going through
+    // discovery.close() directly rather than the full acceptor.stop()
+    // avoids also waiting on directoryServer.close(), which (correctly)
+    // blocks until the dialer's still-open Directory connection ends; that
+    // full-shutdown-with-a-live-peer scenario isn't what's under test here.
+    const peerLeft = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
+    await acceptor.discovery.close();
+    const left = await peerLeft;
+
+    expect(left.deviceId.equals(higher.deviceId)).toBe(true);
+    expect(dialer.registry.has(higher.deviceId, 'Directory')).toBe(false);
+  });
+
+  it('emits dialError, not an unhandled rejection, when a peer is unreachable', async () => {
+    // Bind and immediately release a port so it's very likely closed by the time we dial it.
+    const deadPort = await new Promise<number>((resolve) => {
+      const server = net.createServer();
+      server.listen(0, () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => resolve(port));
+      });
+    });
+
+    const dialerConfig = testConfig('dialer');
+    const fakePeerId = DeviceId.random();
+    // Force the dialer to be numerically lower than the fake peer so it dials.
+    const lower = DeviceId.compare(dialerConfig.deviceId, fakePeerId) < 0 ? dialerConfig.deviceId : fakePeerId;
+    void lower;
+
+    const dialer = makePeer(52031, 52032, {
+      config: dialerConfig,
+      shouldDialPeer: () => true, // force it regardless of convention, since we're fabricating the peer
+    });
+
+    const dialErrorPromise = waitForEvent<{ error: Error }>(dialer, 'dialError');
+    await dialer.start();
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const frame = encodeDiscoveryFrame({
+      deviceId: fakePeerId,
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: deadPort,
+    });
+    raw.send(frame, 52031, '127.0.0.1');
+
+    const { error } = await dialErrorPromise;
+    expect(error).toBeInstanceOf(Error);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it('throws if addServer is called after start()', async () => {
+    const dialer = makePeer(52041, 52042, { config: testConfig('solo') });
+    await dialer.start();
+
+    const server = new StateMapServer(dialer.config.deviceId, dialer.registry);
+    expect(() => dialer.addServer(server)).toThrow();
+  });
+
+  it('throws if discovery is accessed before start()', () => {
+    const peer = makePeer(52051, 52052, { config: testConfig('solo') });
+    expect(() => peer.discovery).toThrow();
+  });
+});

@@ -135,16 +135,32 @@ export class Discovery extends TypedEventEmitter<DiscoveryEvents> {
     if (this.socket) this.sendFrame(this.socket, ConnectionType.Disconnect);
   }
 
-  /** Stops announcing (if active) and closes the underlying socket. */
+  /**
+   * Stops announcing (if active) and closes the underlying socket.
+   *
+   * Deliberately doesn't just call `stopAnnouncing()` then close: that
+   * queues the goodbye frame's `socket.send()` and closes the socket in
+   * the same tick, with nothing guaranteeing the OS has actually flushed
+   * the packet before the socket goes away — confirmed as a real, silent
+   * drop (not just theoretical) via a `Peer` test that closes one side
+   * mid-connection and never sees the other side's `peer` event for it.
+   * Waiting for `send()`'s own callback before closing fixes it.
+   */
   async close(): Promise<void> {
-    this.stopAnnouncing();
     const socket = this.socket;
+    if (socket && this.announceTimer) {
+      clearInterval(this.announceTimer);
+      this.announceTimer = undefined;
+      await new Promise<void>((resolve) => {
+        this.sendFrame(socket, ConnectionType.Disconnect, () => resolve());
+      });
+    }
     this.socket = undefined;
     if (!socket) return;
     await new Promise<void>((resolve) => socket.close(() => resolve()));
   }
 
-  private sendFrame(socket: dgram.Socket, connectionType: ConnectionType): void {
+  private sendFrame(socket: dgram.Socket, connectionType: ConnectionType, callback?: () => void): void {
     const frame = encodeDiscoveryFrame({
       deviceId: this.options.deviceId,
       deviceName: this.options.deviceName,
@@ -153,7 +169,7 @@ export class Discovery extends TypedEventEmitter<DiscoveryEvents> {
       softwareVersion: this.options.softwareVersion,
       servicePort: this.options.servicePort,
     });
-    socket.send(frame, this.options.destinationPort, this.options.broadcastAddress);
+    socket.send(frame, this.options.destinationPort, this.options.broadcastAddress, callback);
   }
 
   private async ensureSocket(): Promise<dgram.Socket> {
