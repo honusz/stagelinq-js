@@ -1,6 +1,7 @@
 /** Small pieces shared across these manual test scripts — not part of the library's public API, just deduplicated between examples/*.ts. */
 import type { DeviceId } from '../src/core/device-id.js';
 import type { DiscoveryPeer } from '../src/core/discovery.js';
+import type { DirectoryConnection } from '../src/services/directory/index.js';
 import { defaultShouldDialPeer, type Peer } from '../src/peer.js';
 
 /** Software known to never run Directory — every example skips dialing these regardless of the DeviceId convention. */
@@ -24,6 +25,35 @@ export function describePeer(peer: Peer, deviceId: DeviceId): string {
   return known
     ? `${known.deviceName} (${deviceId.toUuid()}) — ${known.softwareName} ${known.softwareVersion}`
     : `${deviceId.toUuid()} (not seen via Discovery yet)`;
+}
+
+/**
+ * Wraps `peer.on('serviceAvailable', ...)` so `handler` only fires once per
+ * peer for `serviceName`, even if that peer announces the same service more
+ * than once in a burst — confirmed to happen against real hardware (see
+ * docs/PROTOCOL.md's "TimeSync ping/pong" section and the backlog).
+ * `Peer.serviceAvailable` itself stays unguarded on purpose (it mirrors the
+ * raw wire truth — see its doc comment); dedup is a policy choice for
+ * whoever's dialing, which is why it lives here instead. The guard clears
+ * when a peer leaves, so a genuine reconnect later in the same process
+ * still gets dialed again.
+ */
+export function dedupedServiceAvailable(
+  peer: Peer,
+  serviceName: string,
+  handler: (event: { peer: DiscoveryPeer; port: number; directory: DirectoryConnection }) => void,
+): void {
+  const dialed = new Set<string>();
+  peer.on('serviceAvailable', (event) => {
+    if (event.serviceName !== serviceName) return;
+    const key = event.peer.deviceId.toUuid();
+    if (dialed.has(key)) return;
+    dialed.add(key);
+    handler(event);
+  });
+  peer.on('peerLeft', (left) => {
+    dialed.delete(left.deviceId.toUuid());
+  });
 }
 
 /** Logs a peer's discovery details the same way in every example. */

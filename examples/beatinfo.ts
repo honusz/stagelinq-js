@@ -18,7 +18,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { BeatInfoConnection, BeatInfoServer } from '../src/services/beatinfo/index.js';
-import { describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
 /**
  * Asks for beats and logs whatever comes back — the same treatment for a
@@ -68,8 +68,7 @@ async function main(): Promise<void> {
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  peer.on('serviceAvailable', ({ peer: discovered, serviceName, port }) => {
-    if (serviceName !== 'BeatInfo') return;
+  dedupedServiceAvailable(peer, 'BeatInfo', ({ peer: discovered, port }) => {
     BeatInfoConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
       .then((connection) => watchBeatInfo(connection, discovered.deviceName))
       .catch((error: unknown) => {

@@ -26,7 +26,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
-import { describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
 // A representative slice of Player_States.txt: enough to get a hit
 // regardless of which deck(s) a given peer has loaded, without
@@ -124,8 +124,7 @@ async function main(): Promise<void> {
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  peer.on('serviceAvailable', ({ peer: discovered, serviceName, port }) => {
-    if (serviceName !== 'StateMap') return;
+  dedupedServiceAvailable(peer, 'StateMap', ({ peer: discovered, port }) => {
     StateMapConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
       .then((stateMap) => watchStateMap(stateMap, discovered.deviceName))
       .catch((error: unknown) => {
