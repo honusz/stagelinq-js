@@ -54,8 +54,8 @@ each one looking like a fresh ask to the other.
 
 ## Per-service connect handshake
 
-Every service other than Directory itself (StateMap, BeatInfo, and
-presumably FileTransfer/TimeSync/Broadcast once implemented) opens its
+Every service other than Directory itself (StateMap, BeatInfo, TimeSync, and
+presumably FileTransfer/Broadcast once implemented) opens its
 connection with a handshake that reuses Directory's `ServiceAnnouncement`
 shape byte-for-byte: `MessageType.ServiceAnnouncement (0x00000000)` +
 16-byte deviceId + network-string service name + uint16 port. Only the
@@ -80,12 +80,50 @@ SC6000-to-SC6000 traffic: the reply echoes `value` back **unchanged** — an
 earlier version of this library zeroed it instead, which also happened to
 work in practice, but echoing matches real device behavior.
 
+## TimeSync ping/pong
+
+TimeSync (`src/services/timesync/`) is a dedicated service, on its own
+dialable port advertised via Directory — unlike TimeAlive above, which is
+multiplexed onto an existing Directory connection. Confirmed against two
+real captures of two SC6000 players synced to TimeCode software (a short
+one and a 95-second one spanning both players): after the usual connect
+handshake, the dialing side sends a 12-byte-body `ping` (type `1` + an
+8-byte `clock`) roughly 8 times/second, and the accepting side answers each
+one with a 20-byte-body `pong` (type `2` + `clock` echoed back unchanged +
+an 8-byte `epoch` of its own) — same length-prefixed shape as StateMap's and
+BeatInfo's own messages.
+
+`clock` reads as a nanosecond-resolution *monotonic* clock (device uptime,
+not wall time): it increases by almost exactly its own send interval each
+time (~125,000,000 units per ~125ms gap), so on its own it's only meaningful
+as a round-trip correlation token, not an absolute value. `epoch`, by
+contrast, is genuine nanoseconds since the Unix epoch (millisecond
+precision — the low 6 digits are always zero) and tracked real wall-clock
+time to within about a millisecond over the full 95-second capture, with no
+drift or correction event observed in either capture. What a receiver is
+expected to *do* with `epoch` — adjust a local clock, just display it,
+ignore it — has not been observed; this library exposes `sendPing`/`sendPong`
+as plain primitives and invents no such behavior (same stance as every other
+service here — see `TimeSyncConnection`'s class doc).
+
+**Caveat, not yet resolved:** the "genuine wall-clock time" reading on
+`epoch` above is only confirmed for TimeCode software acting as the
+acceptor/ponger — a role real hardware may not play the same way. A live
+run of `examples/timesync.ts` dialing an actual SC6000 (i.e. the reverse of
+every captured exchange: us pinging the player, the player ponging back)
+showed `epoch` tracking *our own* ping's `clock` value, offset by
+~40ms — plausibly round-trip latency — rather than real 2026 wall-clock
+time. Bare player hardware may simply lack a real-time clock and fall back
+to something clock-adjacent when forced into the ponger role. Needs a real
+packet capture of this exact exchange (not just this library's decoded
+output) before treating either reading as settled — see backlog.
+
 ## Why this is duplicated in code, not shared
 
 Each service under `src/services/` only depends on `src/core`, never on
 another service — enforced by `eslint-plugin-boundaries`, not just
 convention (see the README's "Self-contained services" principle). So even
-though StateMap's and BeatInfo's connect handshakes are byte-identical to
+though StateMap's, BeatInfo's, and TimeSync's connect handshakes are byte-identical to
 Directory's `ServiceAnnouncement` encoding, they can't import Directory's
 codec to produce it — each service's `codec.ts` re-implements those same
 few lines independently. That's intentional, not an oversight: the

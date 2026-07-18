@@ -56,7 +56,8 @@
     "example:discover": "tsx examples/discover.ts",
     "example:directory": "tsx examples/directory.ts",
     "example:statemap": "tsx examples/statemap.ts",
-    "example:beatinfo": "tsx examples/beatinfo.ts"
+    "example:beatinfo": "tsx examples/beatinfo.ts",
+    "example:timesync": "tsx examples/timesync.ts"
   },
   "keywords": [
     "stagelinq",
