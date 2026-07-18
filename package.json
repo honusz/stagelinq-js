@@ -34,6 +34,10 @@
       "types": "./dist/services/timesync/index.d.ts",
       "default": "./dist/services/timesync/index.js"
     },
+    "./syncing": {
+      "types": "./dist/services/syncing/index.d.ts",
+      "default": "./dist/services/syncing/index.js"
+    },
     "./broadcast": {
       "types": "./dist/services/broadcast/index.d.ts",
       "default": "./dist/services/broadcast/index.js"
@@ -57,7 +61,8 @@
     "example:directory": "tsx examples/directory.ts",
     "example:statemap": "tsx examples/statemap.ts",
     "example:beatinfo": "tsx examples/beatinfo.ts",
-    "example:timesync": "tsx examples/timesync.ts"
+    "example:timesync": "tsx examples/timesync.ts",
+    "example:syncing": "tsx examples/syncing.ts"
   },
   "keywords": [
     "stagelinq",
