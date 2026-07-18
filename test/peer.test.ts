@@ -144,17 +144,37 @@ describe('Peer', () => {
 
     expect(dialer.registry.has(higher.deviceId, 'Directory')).toBe(true);
 
-    // Sending the exit frame is all this test cares about — going through
-    // discovery.close() directly rather than the full acceptor.stop()
-    // avoids also waiting on directoryServer.close(), which (correctly)
-    // blocks until the dialer's still-open Directory connection ends; that
-    // full-shutdown-with-a-live-peer scenario isn't what's under test here.
+    // Sending the exit frame is all this test cares about, so it goes
+    // through discovery.close() directly rather than the full
+    // acceptor.stop() — see the dedicated "stop() closes promptly" test
+    // below for the full-shutdown-with-a-live-peer scenario.
     const peerLeft = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
     await acceptor.discovery.close();
     const left = await peerLeft;
 
     expect(left.deviceId.equals(higher.deviceId)).toBe(true);
     expect(dialer.registry.has(higher.deviceId, 'Directory')).toBe(false);
+  });
+
+  it('stop() closes promptly even while a peer is still actively connected', async () => {
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    const dialer = makePeer(52061, 52062, { config: lower });
+    const acceptor = makePeer(52062, 52061, { config: higher });
+
+    const directoryConnected = waitForEvent<unknown>(dialer, 'directoryConnected');
+    await acceptor.start();
+    await dialer.start();
+    await directoryConnected;
+
+    // The dialer's connection to acceptor is still open at this point —
+    // this is exactly the scenario that used to hang forever, since plain
+    // net.Server.close() waits for every accepted connection to end on
+    // its own first. acceptor.stop() must resolve without the dialer
+    // being stopped/closed at all.
+    await acceptor.stop();
   });
 
   it('emits dialError, not an unhandled rejection, when a peer is unreachable', async () => {

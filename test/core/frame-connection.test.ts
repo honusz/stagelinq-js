@@ -109,6 +109,22 @@ describe('FrameConnection / FrameServer (real TCP over loopback)', () => {
     await closePromise;
   });
 
+  it('close() resolves promptly even with a connection still open, instead of waiting forever for the peer to disconnect', async () => {
+    const server = new FrameServer(decodeTestFrame);
+    // Not pushed to `servers` — this test closes it itself, deliberately
+    // without closing `client` first (the scenario that used to hang:
+    // plain net.Server.close() waits for every accepted connection to end
+    // on its own, which a peer that's gone unreachable never does).
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<FrameConnection<string>>(server, 'connection');
+    const client = await FrameConnection.connect('127.0.0.1', port, decodeTestFrame);
+    connections.push(client as FrameConnection<unknown>);
+    await acceptedPromise; // accepted connection is intentionally left open, untracked, un-destroyed
+
+    await server.close(); // must resolve without an explicit timeout/workaround
+  });
+
   it('exposes the remote address/port and supports an ephemeral listen port', async () => {
     const server = new FrameServer(decodeTestFrame);
     servers.push(server);

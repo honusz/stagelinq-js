@@ -92,11 +92,15 @@ interface FrameServerEvents<T> extends EventMap {
 /** Accepts incoming TCP connections and wraps each as a {@link FrameConnection}. */
 export class FrameServer<T> extends TypedEventEmitter<FrameServerEvents<T>> {
   private readonly server: net.Server;
+  private readonly connections = new Set<FrameConnection<T>>();
 
   constructor(private readonly decode: FrameDecoder<T>) {
     super();
     this.server = net.createServer((socket) => {
-      this.emit('connection', new FrameConnection(socket, this.decode));
+      const connection = new FrameConnection(socket, this.decode);
+      this.connections.add(connection);
+      connection.on('close', () => this.connections.delete(connection));
+      this.emit('connection', connection);
     });
     this.server.on('error', (error) => this.emit('error', error));
   }
@@ -118,12 +122,26 @@ export class FrameServer<T> extends TypedEventEmitter<FrameServerEvents<T>> {
     return address.port;
   }
 
+  /**
+   * Stops accepting new connections and closes every connection currently
+   * accepted, rather than waiting indefinitely for each remote peer to
+   * disconnect on its own first. Plain `net.Server.close()` only stops
+   * accepting new connections — its callback doesn't fire until every
+   * existing one has *also* ended, which never happens on its own if a
+   * peer's process is gone, unreachable, or just never sends its own FIN;
+   * confirmed as a real hang, not just theoretical, via `Peer.stop()`
+   * blocking forever with a still-open dialed connection. Existing
+   * connections are destroyed immediately (an abrupt RST, not a graceful
+   * FIN) rather than given a chance to close on their own — the whole
+   * point of this path is "actually stop soon," not "stop eventually."
+   */
   close(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.server.close((error) => {
         if (error) reject(error);
         else resolve();
       });
+      for (const connection of this.connections) connection.destroy();
     });
   }
 }
