@@ -55,7 +55,7 @@ each one looking like a fresh ask to the other.
 ## Per-service connect handshake
 
 Every service other than Directory itself (StateMap, BeatInfo, TimeSync,
-Syncing, and presumably FileTransfer/Broadcast once implemented) opens its
+Syncing, Broadcast, and presumably FileTransfer once implemented) opens its
 connection with a handshake that reuses Directory's `ServiceAnnouncement`
 shape byte-for-byte: `MessageType.ServiceAnnouncement (0x00000000)` +
 16-byte deviceId + network-string service name + uint16 port. Only the
@@ -165,12 +165,42 @@ event. Anything else unrecognized decodes the same way, so real hardware
 traffic that doesn't match any confirmed shape is surfaced for inspection
 rather than silently dropped or misparsed.
 
+## Broadcast: raw database-change events
+
+Broadcast (`src/services/broadcast/`) is the simplest service here.
+Confirmed against two real captures of two SC6000 players (one on an
+older firmware, one on 5.0.3) — the older one incidentally also showing a
+single message split across three separate TCP segments, useful
+confirmation that the usual `FrameStream` reassembly story applies here
+too. After the usual connect handshake, either side just pushes an
+`update` whenever its own database changes — no request/reply, no fixed
+interval or direction, both peers write to the same connection as things
+happen on their end.
+
+Unlike every other service here, there's no `smaa`-style magic or
+separate binary fields: the whole length-prefixed body is plain UTF-8
+JSON text. Every real message observed decoded to a single-key object,
+e.g. `{"engine.track.changed": {"databaseUuid": "...", "trackId": "617"}}`.
+Real keys seen: `engine.track.changed`, `engine.historylist.added`,
+`engine.historylist.trackplayed`, `engine.performanceData.changed` — this
+library doesn't interpret any of them, or their value objects, beyond
+splitting `key` from `value`. What they mean is the consuming
+application's job (per the user who supplied these captures: "we just
+need to emit it, let the application handle").
+
+The one wrinkle: `key` is a literal string containing dots, not a nested
+path — `{"engine.track.changed": {...}}` is one flat key, not three
+levels of nesting. Plain `JSON.parse` handles this correctly, but a
+dot-path helper (lodash's `_.get`, etc.) applied to the parsed object
+would misread it. `decodeBroadcastMessage` splits `key`/`value` up front
+specifically so callers don't have to think about this.
+
 ## Why this is duplicated in code, not shared
 
 Each service under `src/services/` only depends on `src/core`, never on
 another service — enforced by `eslint-plugin-boundaries`, not just
 convention (see the README's "Self-contained services" principle). So even
-though StateMap's, BeatInfo's, TimeSync's, and Syncing's connect handshakes are byte-identical to
+though StateMap's, BeatInfo's, TimeSync's, Syncing's, and Broadcast's connect handshakes are byte-identical to
 Directory's `ServiceAnnouncement` encoding, they can't import Directory's
 codec to produce it — each service's `codec.ts` re-implements those same
 few lines independently. That's intentional, not an oversight: the

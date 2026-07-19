@@ -62,7 +62,8 @@
     "example:statemap": "tsx examples/statemap.ts",
     "example:beatinfo": "tsx examples/beatinfo.ts",
     "example:timesync": "tsx examples/timesync.ts",
-    "example:syncing": "tsx examples/syncing.ts"
+    "example:syncing": "tsx examples/syncing.ts",
+    "example:broadcast": "tsx examples/broadcast.ts"
   },
   "keywords": [
     "stagelinq",
