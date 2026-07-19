@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/core/config.js';
 import { DeviceId } from '../../src/core/device-id.js';
 
@@ -94,26 +94,11 @@ describe('loadConfig', () => {
     expect(config.deviceId.equals(explicitId)).toBe(true);
   });
 
-  it('warns when a persisted device id has an invalid top bit', () => {
-    // Generated before DeviceId.random() clamped the top bit — real
-    // devices silently ECONNRESET a Directory connection opened with one
-    // of these, so loadConfig should flag it rather than load it quietly.
-    writeFileSync(envPath, 'STAGELINQ_DEVICE_ID=80000000-0000-0000-8000-00b4be19a3d1\n');
+  it('accepts a persisted device id with the top bit set (confirmed working against real hardware — see DeviceId\'s class doc)', () => {
+    const explicitId = 'ffff0000-0000-0000-8000-00b4be19a3d1';
+    writeFileSync(envPath, `STAGELINQ_DEVICE_ID=${explicitId}\n`);
 
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const config = loadConfig({ envPath });
-
-    expect(config.deviceId.hasValidTopBit()).toBe(false);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0]?.[0]).toContain('invalid top bit');
-    warn.mockRestore();
-  });
-
-  it('does not warn for a valid persisted device id', () => {
-    loadConfig({ envPath }); // generates a valid one and persists it
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    loadConfig({ envPath });
-    expect(warn).not.toHaveBeenCalled();
-    warn.mockRestore();
+    expect(config.deviceId.toUuid()).toBe(explicitId);
   });
 });

@@ -65,14 +65,6 @@ export function loadConfig(options: LoadConfigOptions = {}): StageLinqConfig {
   const deviceIdValue = resolve('deviceId');
   if (deviceIdValue !== undefined) {
     deviceId = DeviceId.fromUuid(deviceIdValue);
-    if (!deviceId.hasValidTopBit()) {
-      // Was persisted before this was understood/fixed — real devices
-      // silently reset Directory connections opened with an id like this.
-      console.warn(
-        `[node-stagelinq] ${ENV_KEYS.deviceId} in ${envPath} has an invalid top bit and will be rejected by ` +
-          'real devices. Delete that line and rerun to generate a valid one.',
-      );
-    }
   } else {
     deviceId = DeviceId.random();
     writeFileSync(envPath, appendEnvLine(fileContents, ENV_KEYS.deviceId, deviceId.toUuid()), 'utf8');
