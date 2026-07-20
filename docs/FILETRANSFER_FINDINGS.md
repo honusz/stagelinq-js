@@ -12,7 +12,16 @@ ends a real push's retry loop. Three example scripts exist to generate more
 real wire evidence against actual hardware: `examples/filetransfer-download.ts`
 (stat + full chunked read), `examples/filetransfer-browse.ts` (interactive
 `RequestList` traversal), and `examples/filetransfer-watch.ts` (poll-based
-change detection, flow 3a only). Unlike `docs/PROTOCOL.md`, which only
+change detection, flow 3a only). One real (if minimal) piece of source-role
+behavior now exists: any accepted `FileTransferConnection` auto-answers a
+peer's own `RequestList` with an empty, correctly-shaped `Listing` +
+`EndOfListing` — per this doc's own "EndOfListing is required" finding, an
+unanswered `RequestList` makes a real player retry forever, so "we have
+nothing" is the honest minimum, not a stub left for later. `RequestStat`
+and `RequestChunkRange` from a peer are still just surfaced as events, not
+answered — this library doesn't have real files/directories to back a
+fuller source implementation yet. All message type codes now live in one
+place: `FileTransferMessageType` in `codec.ts`. Unlike `docs/PROTOCOL.md`, which only
 records facts confirmed against real hardware, this file is deliberately a
 mix of solid findings and open theories — once live testing resolves more of
 the "Open questions" section below, the confirmed parts should move into

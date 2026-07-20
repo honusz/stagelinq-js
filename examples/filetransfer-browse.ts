@@ -86,7 +86,7 @@ async function main(): Promise<void> {
     console.log(`\nAccepted FileTransfer connection from ${label}`);
     connection.on('connect', (deviceId) => console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`));
     connection.on('requestList', ({ operationId, path }) =>
-      console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
+      console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
     );
   });
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));

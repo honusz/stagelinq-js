@@ -125,7 +125,7 @@ async function main(): Promise<void> {
       console.log(`  <- [${label}] RequestStat(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
     );
     connection.on('requestList', ({ operationId, path }) =>
-      console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
+      console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
     );
     watchMiscTraffic(connection, label);
   });

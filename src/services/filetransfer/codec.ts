@@ -8,6 +8,47 @@ const SERVICE_NAME = 'FileTransfer';
 const MAGIC = 'fltx';
 
 /**
+ * Every FileTransfer message type code seen on the wire, named — see
+ * `docs/FILETRANSFER_FINDINGS.md` for the evidence behind each name.
+ * Deliberately one flat enum rather than a separate "Request"/"Response"
+ * pair: the findings doc is explicit that split is a human convenience,
+ * not a protocol rule — either peer can send any of these on a shared
+ * `operationId`. `decodeFileTransferMessage`'s switch and every
+ * `encode*` function below reference this instead of a bare hex literal,
+ * so the numeric values live in exactly one place.
+ *
+ * `TimeCode = 0x0` is deliberately *not* included — per the findings doc
+ * it has zero wire evidence across every capture seen and is plausibly a
+ * stale/copy-pasted enum entry from wherever this protocol was originally
+ * reverse engineered. Leaving it out means it falls through
+ * `decodeFileTransferMessage`'s `default` case like any other type this
+ * library has no confirmed shape for, rather than being given a name this
+ * library can't back up.
+ */
+export enum FileTransferMessageType {
+  FileStat = 0x1,
+  EndOfListing = 0x2,
+  Listing = 0x3,
+  FileSize = 0x4,
+  FileTransferChunk = 0x5,
+  DataUpdate = 0x6,
+  PageLockAck = 0x7,
+  Unknown0x8 = 0x8,
+  DeviceShutdown = 0x9,
+  PingAck = 0xa,
+  RequestStat = 0x7d1,
+  RequestList = 0x7d2,
+  Unknown0x7d3 = 0x7d3,
+  RequestFileSize = 0x7d4,
+  RequestChunkRange = 0x7d5,
+  TransferComplete = 0x7d6,
+  PushChunkData = 0x7d7,
+  PushComplete = 0x7d8,
+  PageLock = 0x7d9,
+  Ping = 0x7da,
+}
+
+/**
  * A FileTransfer frame as decoded off the wire. Field names and the
  * evidence behind each shape are documented in detail in
  * `docs/FILETRANSFER_FINDINGS.md` — this is deliberately a *much* bigger
@@ -30,9 +71,8 @@ const MAGIC = 'fltx';
  * what a caller should *do* about it. `FileTransferConnection` surfaces
  * these as plain events and invents no behavior around them — same stance
  * as every other service in this library. Only a type code this library
- * has never seen documented at all (in particular `TimeCode = 0x0`, which
- * per the findings doc has zero wire evidence across four captures and is
- * plausibly a stale/copy-pasted enum entry) falls through to `unknown`.
+ * has never seen documented at all (in particular `TimeCode = 0x0`, see
+ * {@link FileTransferMessageType}) falls through to `unknown`.
  */
 export type FileTransferMessage =
   | { kind: 'connect'; deviceId: DeviceId; port: number }
@@ -57,7 +97,7 @@ export type FileTransferMessage =
   | { kind: 'requestFileSize'; operationId: number; path: string }
   | { kind: 'fileSize'; operationId: number; fileSize: number }
   | { kind: 'requestList'; operationId: number; path: string }
-  /** One `Listing` may be one of several messages for the same `operationId` — see `first`/`last`. */
+  /** One `Listing` may be one of several messages for the same `operationId` — see `first`/`last`. Per the findings doc, `isDirectory` applies to the whole message, not per entry — a single `Listing` can't mix files and directories. */
   | {
       kind: 'listing';
       operationId: number;
@@ -113,7 +153,7 @@ export function encodeFileTransferConnect(deviceId: DeviceId, port: number): Buf
 }
 
 /** Wraps `body` in FileTransfer's outer frame: `[u32 outerLen]['fltx'][operationId][type][body]`. */
-function encodeFrame(operationId: number, type: number, body: Buffer): Buffer {
+function encodeFrame(operationId: number, type: FileTransferMessageType, body: Buffer): Buffer {
   const inner = new ByteWriter().writeAscii(MAGIC).writeUInt32(operationId).writeUInt32(type).writeBytes(body).toBuffer();
   return new ByteWriter().writeUInt32(inner.length).writeBytes(inner).toBuffer();
 }
@@ -130,29 +170,58 @@ function encodeFrame(operationId: number, type: number, body: Buffer): Buffer {
  */
 export function encodeUnknown0x8(operationId: number, value: string): Buffer {
   const body = new ByteWriter().writeNetworkString(value).toBuffer();
-  return encodeFrame(operationId, 0x8, body);
+  return encodeFrame(operationId, FileTransferMessageType.Unknown0x8, body);
 }
 
 export function encodeRequestStat(operationId: number, path: string): Buffer {
   const body = new ByteWriter().writeNetworkString(path).toBuffer();
-  return encodeFrame(operationId, 0x7d1, body);
+  return encodeFrame(operationId, FileTransferMessageType.RequestStat, body);
 }
 
 /** Per the findings doc, real requests append a trailing `u32 = 0` after the path whose meaning isn't known yet — included here to match the wire exactly. */
 export function encodeRequestFileSize(operationId: number, path: string): Buffer {
   const body = new ByteWriter().writeNetworkString(path).writeUInt32(0).toBuffer();
-  return encodeFrame(operationId, 0x7d4, body);
+  return encodeFrame(operationId, FileTransferMessageType.RequestFileSize, body);
 }
 
 /** An empty `path` lists the root (top-level sources); a non-empty one lists that path's children. */
 export function encodeRequestList(operationId: number, path: string): Buffer {
   const body = new ByteWriter().writeNetworkString(path).toBuffer();
-  return encodeFrame(operationId, 0x7d2, body);
+  return encodeFrame(operationId, FileTransferMessageType.RequestList, body);
+}
+
+/**
+ * Builds a `Listing` response: `[u32 count][{u32 nameLen, UTF-16BE
+ * name}...][first][last][directory]`. This library only ever sends the
+ * empty case in practice (see `FileTransferConnection`'s auto-reply to an
+ * incoming `RequestList` — this library doesn't implement being a real
+ * source with real entries to list), but the encoder is general. Per the
+ * findings doc, `isDirectory` applies to the whole message, not per
+ * entry — a single `Listing` can't mix files and directories.
+ */
+export function encodeListing(operationId: number, names: string[], options: { first: boolean; last: boolean; isDirectory: boolean }): Buffer {
+  const writer = new ByteWriter().writeUInt32(names.length);
+  for (const name of names) writer.writeNetworkString(name);
+  writer.writeUInt8(options.first ? 1 : 0).writeUInt8(options.last ? 1 : 0).writeUInt8(options.isDirectory ? 1 : 0);
+  return encodeFrame(operationId, FileTransferMessageType.Listing, writer.toBuffer());
+}
+
+/**
+ * Required after every `Listing` response — see the findings doc: a real
+ * player retries `RequestList` forever if this is omitted. `success =
+ * false` is what real captures show for a listing of a nonexistent path
+ * or an ejected volume; this library only ever sends `true` today (see
+ * `FileTransferConnection`'s auto-reply — an incoming `RequestList` always
+ * gets a well-formed "we have nothing" answer, never a failure).
+ */
+export function encodeEndOfListing(operationId: number, success: boolean): Buffer {
+  const body = new ByteWriter().writeUInt8(success ? 1 : 0).writeUInt32(0).writeUInt64(0x7fffffffffffffffn).toBuffer();
+  return encodeFrame(operationId, FileTransferMessageType.EndOfListing, body);
 }
 
 /** Only ever observed as an empty-body message following an empty `Listing` + `EndOfListing` — see the findings doc. */
 export function encodeUnknown0x7d3(operationId: number): Buffer {
-  return encodeFrame(operationId, 0x7d3, Buffer.alloc(0));
+  return encodeFrame(operationId, FileTransferMessageType.Unknown0x7d3, Buffer.alloc(0));
 }
 
 /**
@@ -164,11 +233,11 @@ export function encodeUnknown0x7d3(operationId: number): Buffer {
  */
 export function encodeRequestChunkRange(operationId: number, startChunkIndex: bigint, endChunkIndex: bigint): Buffer {
   const body = new ByteWriter().writeUInt64(1n).writeUInt64(startChunkIndex).writeUInt64(endChunkIndex).toBuffer();
-  return encodeFrame(operationId, 0x7d5, body);
+  return encodeFrame(operationId, FileTransferMessageType.RequestChunkRange, body);
 }
 
 export function encodeTransferComplete(operationId: number): Buffer {
-  return encodeFrame(operationId, 0x7d6, Buffer.alloc(0));
+  return encodeFrame(operationId, FileTransferMessageType.TransferComplete, Buffer.alloc(0));
 }
 
 /**
@@ -180,23 +249,23 @@ export function encodeTransferComplete(operationId: number): Buffer {
  */
 export function encodePushChunkData(operationId: number, byteOffset: bigint, data: Buffer): Buffer {
   const body = new ByteWriter().writeUInt64(byteOffset).writeUInt32(data.length).writeBytes(data).toBuffer();
-  return encodeFrame(operationId, 0x7d7, body);
+  return encodeFrame(operationId, FileTransferMessageType.PushChunkData, body);
 }
 
 export function encodePushComplete(operationId: number): Buffer {
-  return encodeFrame(operationId, 0x7d8, Buffer.alloc(0));
+  return encodeFrame(operationId, FileTransferMessageType.PushComplete, Buffer.alloc(0));
 }
 
 /** Purpose unconfirmed (current best guess: per-page lock/unlock) — see the findings doc. Exposed for manual experimentation, not sent automatically by anything in this library. */
 export function encodePageLock(operationId: number, value: number): Buffer {
   const body = new ByteWriter().writeUInt32(value).toBuffer();
-  return encodeFrame(operationId, 0x7d9, body);
+  return encodeFrame(operationId, FileTransferMessageType.PageLock, body);
 }
 
 /** 8-byte zero body, per every real example seen. */
 export function encodePing(operationId: number): Buffer {
   const body = new ByteWriter().writeUInt64(0n).toBuffer();
-  return encodeFrame(operationId, 0x7da, body);
+  return encodeFrame(operationId, FileTransferMessageType.Ping, body);
 }
 
 /**
@@ -266,12 +335,12 @@ function decodeChunkBody(body: ByteReader): { byteOffset: bigint; data: Buffer }
  * the connection handshake, every other frame shares the same outer
  * envelope (`[u32 outerLen]['fltx'][operationId][type][body]` — see
  * `docs/FILETRANSFER_FINDINGS.md`'s "Wire framing" section), so this reads
- * that envelope once and branches on `type`. See {@link FileTransferMessage}
- * for what's confirmed vs. still a guess for each shape; a `type` this
- * library has no confirmed shape for at all (in particular `0x0`,
- * carried over from an original enum reference with zero wire evidence —
- * see the findings doc) falls through to the generic `unknown` case, same
- * as every other service here.
+ * that envelope once and branches on `type` (see {@link FileTransferMessageType}
+ * for what each numeric value means). See {@link FileTransferMessage} for
+ * what's confirmed vs. still a guess for each shape; a `type` this library
+ * has no confirmed shape for at all (in particular `0x0` — see
+ * {@link FileTransferMessageType}'s doc comment) falls through to the
+ * generic `unknown` case, same as every other service here.
  */
 export function decodeFileTransferMessage(reader: ByteReader): FileTransferMessage {
   const handshake = tryDecodeConnectHandshake(reader);
@@ -284,68 +353,68 @@ export function decodeFileTransferMessage(reader: ByteReader): FileTransferMessa
     throw new Error(`FileTransfer: expected '${MAGIC}' magic, got ${JSON.stringify(magic)}`);
   }
   const operationId = inner.readUInt32();
-  const type = inner.readUInt32();
+  const type: FileTransferMessageType = inner.readUInt32();
   const body = new ByteReader(inner.readBytes(inner.remaining));
 
   switch (type) {
-    case 0x1:
+    case FileTransferMessageType.FileStat:
       return decodeFileStatBody(operationId, body);
-    case 0x2: {
+    case FileTransferMessageType.EndOfListing: {
       const success = body.readUInt8() !== 0;
       body.readUInt32(); // reserved, always seen as 0
       body.readUInt64(); // sentinel, always seen as 0x7fffffffffffffff — see the findings doc's "127.255.255.255?" aside
       return { kind: 'endOfListing', operationId, success };
     }
-    case 0x3:
+    case FileTransferMessageType.Listing:
       return decodeListingBody(operationId, body);
-    case 0x4: {
+    case FileTransferMessageType.FileSize: {
       body.readUInt32(); // reserved, always seen as 0
       const fileSize = body.readUInt32();
       body.readUInt32(); // reserved, always seen as 1
       return { kind: 'fileSize', operationId, fileSize };
     }
-    case 0x5: {
+    case FileTransferMessageType.FileTransferChunk: {
       const { byteOffset, data } = decodeChunkBody(body);
       return { kind: 'fileTransferChunk', operationId, byteOffset, data };
     }
-    case 0x6:
+    case FileTransferMessageType.DataUpdate:
       return { kind: 'dataUpdate', operationId, body: body.readBytes(body.remaining) };
-    case 0x7: {
+    case FileTransferMessageType.PageLockAck: {
       body.readUInt8(); // flag, always seen as 1
       const value = body.readUInt32();
       return { kind: 'pageLockAck', operationId, value };
     }
-    case 0x8:
+    case FileTransferMessageType.Unknown0x8:
       return { kind: 'unknown0x8', operationId, value: body.readNetworkString() };
-    case 0x9:
+    case FileTransferMessageType.DeviceShutdown:
       return { kind: 'deviceShutdown', operationId };
-    case 0xa:
+    case FileTransferMessageType.PingAck:
       return { kind: 'pingAck', operationId };
-    case 0x7d1:
+    case FileTransferMessageType.RequestStat:
       return { kind: 'requestStat', operationId, path: body.readNetworkString() };
-    case 0x7d2:
+    case FileTransferMessageType.RequestList:
       return { kind: 'requestList', operationId, path: body.readNetworkString() };
-    case 0x7d3:
+    case FileTransferMessageType.Unknown0x7d3:
       return { kind: 'unknown0x7d3', operationId };
-    case 0x7d4:
+    case FileTransferMessageType.RequestFileSize:
       return { kind: 'requestFileSize', operationId, path: body.readNetworkString() };
-    case 0x7d5: {
+    case FileTransferMessageType.RequestChunkRange: {
       body.readUInt64(); // const, always seen as 1
       const startChunkIndex = body.readUInt64();
       const endChunkIndex = body.readUInt64();
       return { kind: 'requestChunkRange', operationId, startChunkIndex, endChunkIndex };
     }
-    case 0x7d6:
+    case FileTransferMessageType.TransferComplete:
       return { kind: 'transferComplete', operationId };
-    case 0x7d7: {
+    case FileTransferMessageType.PushChunkData: {
       const { byteOffset, data } = decodeChunkBody(body);
       return { kind: 'pushChunkData', operationId, byteOffset, data };
     }
-    case 0x7d8:
+    case FileTransferMessageType.PushComplete:
       return { kind: 'pushComplete', operationId };
-    case 0x7d9:
+    case FileTransferMessageType.PageLock:
       return { kind: 'pageLock', operationId, value: body.readUInt32() };
-    case 0x7da:
+    case FileTransferMessageType.Ping:
       return { kind: 'ping', operationId };
     default:
       return { kind: 'unknown', operationId, type, body: body.readBytes(body.remaining) };

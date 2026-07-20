@@ -274,6 +274,24 @@ describe('FileTransferConnection / FileTransferServer (real TCP over loopback)',
     expect(await unknownPromise).toEqual({ operationId: 1, type: 0x0, body: Buffer.from('bogus') });
   });
 
+  it('auto-answers a peer\'s RequestList with an empty, well-formed Listing + EndOfListing (this library has no real source role — see the class doc)', async () => {
+    const server = new FileTransferServer(DeviceId.random());
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<FileTransferConnection>(server, 'connection');
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    wrappedConnections.push(await acceptedPromise);
+
+    // The accepted side is a real FileTransferConnection, so it auto-replies
+    // to our RequestList the same way it would for any other peer — this
+    // confirms the "we have nothing" answer really is wired end to end,
+    // not just constructible in isolation.
+    const result = await client.requestList(1, '');
+    expect(result).toEqual({ success: true, entries: [] });
+  });
+
   it('registers itself as a service on listen, at its own bound port', async () => {
     const ourDeviceId = DeviceId.random();
     const registry = new ServiceRegistry();

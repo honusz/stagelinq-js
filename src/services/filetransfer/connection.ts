@@ -1,6 +1,8 @@
 import {
   decodeFileTransferMessage,
+  encodeEndOfListing,
   encodeFileTransferConnect,
+  encodeListing,
   encodePageLock,
   encodePing,
   encodePushChunkData,
@@ -105,7 +107,7 @@ interface PendingListing {
  * caller to thread the right `operationId` through a related sequence of
  * calls rather than hiding that detail.
  *
- * Two mechanical exchanges are handled automatically, the same way this
+ * Three mechanical exchanges are handled automatically, the same way this
  * library already treats `TimeAlive`'s echoed value or every other
  * service's connect handshake — real, required-looking wire behavior with
  * no confirmed semantic meaning, performed without being understood:
@@ -114,6 +116,15 @@ interface PendingListing {
  * - The empty-body acknowledgment after an empty `Listing` (`unknown0x7d3`
  *   — sent automatically by `requestList` when it completes with zero
  *   entries), matching what every real capture with an empty listing shows.
+ * - Answering a peer's own `RequestList` (a peer asking *us* what we have
+ *   to offer) with an empty, well-formed `Listing` + `EndOfListing` —
+ *   this library doesn't implement being a real source with real entries
+ *   to list (see `FileTransferServer`'s class doc), but per the findings
+ *   doc a real player retries `RequestList` forever if it never gets a
+ *   `Listing`/`EndOfListing` pair back at all, so "we have nothing" is
+ *   the one honest, correctly-shaped answer available — leaving an
+ *   incoming `RequestList` unanswered isn't a neutral choice, it actively
+ *   causes that retry loop.
  *
  * Everything else is a plain primitive: `requestStat`/`requestFileSize`/
  * `requestList`/`requestChunk` each return a `Promise` for their one
@@ -369,6 +380,12 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
         return;
       case 'requestList':
         this.emit('requestList', { operationId: message.operationId, path: message.path });
+        // Mechanical mimicry of a correct source implementation — see the
+        // class doc's third bullet. This library has nothing real to
+        // list, but a well-formed "empty" answer is required to avoid the
+        // documented retry-forever loop; it's not optional silence.
+        this.connection.send(encodeListing(message.operationId, [], { first: true, last: true, isDirectory: false }));
+        this.connection.send(encodeEndOfListing(message.operationId, true));
         return;
       case 'requestChunkRange':
         this.emit('requestChunkRange', {
@@ -423,13 +440,19 @@ interface FileTransferServerEvents extends EventMap {
 /**
  * Accepts incoming FileTransfer connections and wraps each one — the
  * responder half needed for peers that expect to be the one dialing out.
- * Purely transport: this library does not yet implement the *listing/source*
- * role (answering a peer's `RequestStat`/`RequestList`/`RequestChunkRange`
- * with real data) — see `docs/FILETRANSFER_FINDINGS.md`'s note on the
- * per-path `operationId` reuse a real server needs to handle. An accepted
- * `FileTransferConnection` still surfaces a peer's requests as events
- * (`requestStat`, `requestList`, etc.) so this can grow into a real source
- * implementation later without changing the wire-level plumbing.
+ * Purely transport: this library does not implement being a real
+ * *source* with actual files/directories to offer — `RequestStat` and
+ * `RequestChunkRange` from a peer go unanswered beyond being surfaced as
+ * events (`requestStat`, `requestChunkRange`, ...). The one exception is
+ * `RequestList`, which every accepted `FileTransferConnection` answers
+ * automatically with an empty, correctly-shaped `Listing`/`EndOfListing`
+ * pair — see `FileTransferConnection`'s class doc for why that one case
+ * gets real (if minimal) behavior rather than just an event: an
+ * unanswered `RequestList` causes a real player to retry forever, per
+ * `docs/FILETRANSFER_FINDINGS.md`. Growing this into a real source (with
+ * actual entries, `RequestStat`/`RequestChunkRange` answers, and the
+ * per-path `operationId` reuse a real server needs to handle — see the
+ * findings doc) is still future work.
  */
 export class FileTransferServer extends TypedEventEmitter<FileTransferServerEvents> {
   private readonly server: FrameServer<FileTransferMessage>;
