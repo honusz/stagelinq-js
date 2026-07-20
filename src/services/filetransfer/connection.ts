@@ -1,0 +1,460 @@
+import {
+  decodeFileTransferMessage,
+  encodeFileTransferConnect,
+  encodePageLock,
+  encodePing,
+  encodePushChunkData,
+  encodePushComplete,
+  encodeRequestChunkRange,
+  encodeRequestFileSize,
+  encodeRequestList,
+  encodeRequestStat,
+  encodeTransferComplete,
+  encodeUnknown0x7d3,
+  encodeUnknown0x8,
+  type FileTransferMessage,
+} from './codec.js';
+import type { DeviceId } from '../../core/device-id.js';
+import { FrameConnection, FrameServer } from '../../core/frame-connection.js';
+import { ServiceRegistry } from '../../core/service-registry.js';
+import { TypedEventEmitter, type EventMap } from '../../core/typed-emitter.js';
+
+const FILETRANSFER_SERVICE_NAME = 'FileTransfer';
+
+/** Result of {@link FileTransferConnection.requestStat} — see the `fileStat` case in `FileTransferMessage` for what's confirmed vs. still a guess. */
+export interface FileStatResult {
+  exists: boolean;
+  permissions: number;
+  unknownBlocks: [Buffer, Buffer, Buffer];
+  fileSize: bigint;
+}
+
+/** Result of {@link FileTransferConnection.requestList}. */
+export interface ListResult {
+  entries: { name: string; isDirectory: boolean }[];
+  success: boolean;
+}
+
+/** Result of {@link FileTransferConnection.requestChunk}. */
+export interface ChunkResult {
+  byteOffset: bigint;
+  data: Buffer;
+}
+
+interface FileTransferConnectionEvents extends EventMap {
+  /** Fired once, when the dialing side's opening handshake tells us who they are. Only ever fires on an accepted connection — see `remoteDeviceId`. */
+  connect: [DeviceId];
+  /** The type-8 exchange every real connection performs right after connecting — see `encodeUnknown0x8`'s doc comment. This connection already auto-replies to it; this event is purely observational. */
+  unknown0x8: [{ operationId: number; value: string }];
+  /** A `Listing` arrived — fires for every message, including intermediate ones before `last`. Most callers want `requestList` instead; this is here for watching listing traffic that wasn't necessarily requested via this connection (e.g. this library being dialed by a peer that treats it as a source — not something this library implements the server side of yet). */
+  listing: [{ operationId: number; entries: { name: string; isDirectory: boolean }[]; first: boolean; last: boolean }];
+  endOfListing: [{ operationId: number; success: boolean }];
+  /** See the `unknown0x7d3` case in `FileTransferMessage` — purpose still a guess. */
+  unknown0x7d3: [{ operationId: number }];
+  /** A peer asked *us* to stat/list/read something — this library doesn't implement the listing/source role yet (see docs/FILETRANSFER_FINDINGS.md), so these just surface raw rather than being silently dropped. */
+  requestStat: [{ operationId: number; path: string }];
+  requestFileSize: [{ operationId: number; path: string }];
+  requestList: [{ operationId: number; path: string }];
+  requestChunkRange: [{ operationId: number; startChunkIndex: bigint; endChunkIndex: bigint }];
+  transferComplete: [{ operationId: number }];
+  /** A peer pushing its own changes back to us — see the `pushChunkData` case in `FileTransferMessage`. This library never sends these on its own initiative; receiving one just means a peer treats us as a source it doesn't own the disk for. */
+  pushChunkData: [{ operationId: number; byteOffset: bigint; data: Buffer }];
+  pushComplete: [{ operationId: number }];
+  /** Purpose unconfirmed — see the `pageLock` case in `FileTransferMessage`. */
+  pageLock: [{ operationId: number; value: number }];
+  pageLockAck: [{ operationId: number; value: number }];
+  ping: [{ operationId: number }];
+  pingAck: [{ operationId: number }];
+  /** Meaning unresolved — see the `dataUpdate` case in `FileTransferMessage`. */
+  dataUpdate: [{ operationId: number; body: Buffer }];
+  /** The backing resource for `operationId` just disappeared (e.g. a USB drive was ejected). Any pending `requestStat`/`requestFileSize`/`requestList`/`requestChunk` call for the same `operationId` rejects at the same time this fires. */
+  deviceShutdown: [{ operationId: number }];
+  /** A message this library doesn't recognize at all arrived — see `decodeFileTransferMessage`'s doc comment. */
+  unknown: [{ operationId: number; type: number; body: Buffer }];
+  close: [];
+  error: [Error];
+}
+
+interface PendingRequest {
+  resolve: (message: FileTransferMessage) => void;
+  reject: (error: Error) => void;
+}
+
+interface PendingListing {
+  entries: { name: string; isDirectory: boolean }[];
+  resolve: (result: ListResult) => void;
+  reject: (error: Error) => void;
+}
+
+/**
+ * One live FileTransfer exchange with a peer, regardless of whether the
+ * underlying connection was dialed out or accepted.
+ *
+ * Unlike every other service in this library, FileTransfer multiplexes
+ * many independent logical operations (a directory browse, a file read, a
+ * long-lived "watch" handle) over one connection, distinguished by a
+ * numeric `operationId` that the *caller* controls — see
+ * `docs/FILETRANSFER_FINDINGS.md`'s "Wire framing" section. This class
+ * does not allocate or reuse `operationId`s on your behalf beyond handing
+ * out fresh ones via {@link allocateOperationId}: real captures show a
+ * single logical file operation (stat → size → every chunk read →
+ * `TransferComplete`) reusing *one* `operationId` throughout, and a
+ * "watch" (re-reading a chunk later to check for changes) reusing the
+ * *original* read's `operationId` rather than minting a new one — both are
+ * real protocol behavior, not incidental, so this class leaves it to the
+ * caller to thread the right `operationId` through a related sequence of
+ * calls rather than hiding that detail.
+ *
+ * Two mechanical exchanges are handled automatically, the same way this
+ * library already treats `TimeAlive`'s echoed value or every other
+ * service's connect handshake — real, required-looking wire behavior with
+ * no confirmed semantic meaning, performed without being understood:
+ * - The type-8 exchange right after connecting (`unknown0x8` — this side
+ *   sends it if it dialed, and auto-replies whenever one arrives).
+ * - The empty-body acknowledgment after an empty `Listing` (`unknown0x7d3`
+ *   — sent automatically by `requestList` when it completes with zero
+ *   entries), matching what every real capture with an empty listing shows.
+ *
+ * Everything else is a plain primitive: `requestStat`/`requestFileSize`/
+ * `requestList`/`requestChunk` each return a `Promise` for their one
+ * confirmed response, correlated by `operationId`; anything that can
+ * legitimately arrive unsolicited (`ping`, `pageLock`, `dataUpdate`,
+ * `pushChunkData`, a peer's own `requestStat`/`requestList`/...) is just an
+ * event. This class doesn't decide when to re-read a file, when to push
+ * changes back, or what a `dataUpdate` means — see the findings doc for
+ * what's confirmed and what's still an open question before building
+ * policy on top of this.
+ */
+export class FileTransferConnection extends TypedEventEmitter<FileTransferConnectionEvents> {
+  private readonly connection: FrameConnection<FileTransferMessage>;
+  private knownRemoteDeviceId: DeviceId | undefined;
+  private nextOperationId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private readonly pendingListings = new Map<number, PendingListing>();
+
+  /**
+   * `remoteDeviceId` is only ever relevant here as a starting value for
+   * the *dialing* side (see the class doc): an accepted connection always
+   * learns it from the peer's own handshake instead, moments after this
+   * constructor runs, which overwrites whatever was passed in here.
+   */
+  constructor(connection: FrameConnection<FileTransferMessage>, remoteDeviceId?: DeviceId) {
+    super();
+    this.connection = connection;
+    this.knownRemoteDeviceId = remoteDeviceId;
+
+    this.connection.on('frame', (message) => this.handleFrame(message));
+    this.connection.on('close', () => this.emit('close'));
+    this.connection.on('error', (error) => this.emit('error', error));
+  }
+
+  get remoteAddress(): string | undefined {
+    return this.connection.remoteAddress;
+  }
+
+  /** Same rules as `SyncingConnection.remoteDeviceId` — see its doc comment. */
+  get remoteDeviceId(): DeviceId | undefined {
+    return this.knownRemoteDeviceId;
+  }
+
+  /**
+   * Hands out the next never-before-used `operationId` on this connection.
+   * Plain incrementing counter starting at 1 — real captures don't suggest
+   * any particular numbering scheme matters, only that an `operationId`
+   * stays constant for the life of one logical operation (see the class
+   * doc). `0` is deliberately never handed out: the findings doc notes
+   * older firmware sending a single `DeviceShutdown` with `operationId = 0`
+   * as a possible "all open operations" broadcast, so it may not be a safe
+   * value to use for a real operation.
+   */
+  allocateOperationId(): number {
+    return this.nextOperationId++;
+  }
+
+  /** Requests a path's metadata. See the `fileStat` case in `FileTransferMessage` for which fields are actually confirmed. */
+  requestStat(operationId: number, path: string): Promise<FileStatResult> {
+    const result = this.awaitOperation(operationId, 'fileStat');
+    this.connection.send(encodeRequestStat(operationId, path));
+    return result.then((message) => {
+      if (message.kind !== 'fileStat') throw new Error('unreachable');
+      return { exists: message.exists, permissions: message.permissions, unknownBlocks: message.unknownBlocks, fileSize: message.fileSize };
+    });
+  }
+
+  /** Lightweight existence/size check — see `encodeRequestFileSize`'s doc comment for how it differs from `requestStat`. */
+  requestFileSize(operationId: number, path: string): Promise<{ fileSize: number }> {
+    const result = this.awaitOperation(operationId, 'fileSize');
+    this.connection.send(encodeRequestFileSize(operationId, path));
+    return result.then((message) => {
+      if (message.kind !== 'fileSize') throw new Error('unreachable');
+      return { fileSize: message.fileSize };
+    });
+  }
+
+  /**
+   * Lists a path's children (an empty `path` lists the root). Aggregates
+   * every `Listing` message for `operationId` until `last`, then waits for
+   * the required `EndOfListing` before resolving — see
+   * `docs/FILETRANSFER_FINDINGS.md`'s writeup of why `EndOfListing` can't
+   * be skipped. If the listing comes back empty, this also sends the
+   * `unknown0x7d3` acknowledgment automatically, mirroring every real
+   * capture with an empty listing (see `encodeUnknown0x7d3`'s doc comment).
+   */
+  requestList(operationId: number, path: string): Promise<ListResult> {
+    const result = new Promise<ListResult>((resolve, reject) => {
+      this.pendingListings.set(operationId, { entries: [], resolve, reject });
+    });
+    this.connection.send(encodeRequestList(operationId, path));
+    return result;
+  }
+
+  /**
+   * Reads one chunk by index. `chunkSize` is not a protocol constant (see
+   * `docs/FILETRANSFER_FINDINGS.md` — it's varied by firmware); derive it
+   * from `data.length` on the response rather than assuming a fixed value.
+   * To download a whole file: call this with increasing `chunkIndex`
+   * starting at `0n`, accumulating `data`, until the total bytes collected
+   * reach the size learned from `requestStat`/`requestFileSize` — do not
+   * assume chunk requests need to be sequential in general (real captures
+   * show wildly non-sequential access), just that downloading a file start
+   * to finish naturally is.
+   */
+  requestChunk(operationId: number, chunkIndex: bigint): Promise<ChunkResult> {
+    const result = this.awaitOperation(operationId, 'fileTransferChunk');
+    this.connection.send(encodeRequestChunkRange(operationId, chunkIndex, chunkIndex));
+    return result.then((message) => {
+      if (message.kind !== 'fileTransferChunk') throw new Error('unreachable');
+      return { byteOffset: message.byteOffset, data: message.data };
+    });
+  }
+
+  /** Signals this side is done with `operationId` — sent once, at the end of a read, per every real capture seen. */
+  sendTransferComplete(operationId: number): void {
+    this.connection.send(encodeTransferComplete(operationId));
+  }
+
+  /** Pushes our own changes back to a source we don't own the disk for. See the `pushChunkData` case in `FileTransferMessage` — this is the least-confirmed part of the protocol; nothing in this library decides *when* to call this. */
+  sendPushChunkData(operationId: number, byteOffset: bigint, data: Buffer): void {
+    this.connection.send(encodePushChunkData(operationId, byteOffset, data));
+  }
+
+  sendPushComplete(operationId: number): void {
+    this.connection.send(encodePushComplete(operationId));
+  }
+
+  /** Purpose unconfirmed — see `encodePageLock`'s doc comment. Exposed for manual experimentation against real hardware, not sent automatically by anything above. */
+  sendPageLock(operationId: number, value: number): void {
+    this.connection.send(encodePageLock(operationId, value));
+  }
+
+  /** 8-byte zero body, per every real example seen — not answered automatically; watch the `pingAck` event. */
+  sendPing(operationId: number): void {
+    this.connection.send(encodePing(operationId));
+  }
+
+  close(): void {
+    this.connection.close();
+  }
+
+  /**
+   * Dials out to a peer's FileTransfer port and wraps the connection.
+   * Sends the connection-opening handshake identifying `ourDeviceId`
+   * (required on the dialing side — an accepting side never sends one
+   * back), then the type-8 exchange every real dialer performs right
+   * after (see `encodeUnknown0x8`'s doc comment). That second exchange is
+   * fire-and-forget: this doesn't wait for the peer's reply before
+   * resolving, since its purpose (and whether every real peer even sends
+   * one back) isn't confirmed — watch the `unknown0x8` event if you need
+   * to observe it.
+   *
+   * `remoteDeviceId` is optional, but worth passing whenever the caller
+   * already knows it — see `SyncingConnection.connect`'s doc comment for
+   * why (same reasoning applies here).
+   */
+  static async connect(
+    host: string,
+    port: number,
+    ourDeviceId: DeviceId,
+    remoteDeviceId?: DeviceId,
+  ): Promise<FileTransferConnection> {
+    const raw = await FrameConnection.connect(host, port, decodeFileTransferMessage);
+    raw.send(encodeFileTransferConnect(ourDeviceId, raw.localPort ?? 0));
+    raw.send(encodeUnknown0x8(0, '2'));
+    return new FileTransferConnection(raw, remoteDeviceId);
+  }
+
+  private awaitOperation(operationId: number, expectedKind: FileTransferMessage['kind']): Promise<FileTransferMessage> {
+    return new Promise<FileTransferMessage>((resolve, reject) => {
+      this.pending.set(operationId, { resolve, reject });
+    }).then((message) => {
+      if (message.kind !== expectedKind) {
+        throw new Error(`FileTransfer: expected a ${expectedKind} response for operationId ${operationId}, got ${message.kind}`);
+      }
+      return message;
+    });
+  }
+
+  private failOperation(operationId: number, error: Error): void {
+    this.pending.get(operationId)?.reject(error);
+    this.pending.delete(operationId);
+    this.pendingListings.get(operationId)?.reject(error);
+    this.pendingListings.delete(operationId);
+  }
+
+  private handleFrame(message: FileTransferMessage): void {
+    if (message.kind === 'connect') {
+      this.knownRemoteDeviceId = message.deviceId;
+      this.emit('connect', message.deviceId);
+      return;
+    }
+
+    if (message.kind === 'unknown0x8') {
+      // Mechanical mimicry of the observed acceptor-replies pattern — see encodeUnknown0x8's doc comment. Done regardless of whether we dialed or were dialed: both roles have been seen replying to this on real hardware.
+      this.connection.send(encodeUnknown0x8(message.operationId, '1'));
+      this.emit('unknown0x8', { operationId: message.operationId, value: message.value });
+      return;
+    }
+
+    if (message.kind === 'deviceShutdown') {
+      this.failOperation(message.operationId, new Error(`FileTransfer: operationId ${message.operationId} was torn down (DeviceShutdown)`));
+      this.emit('deviceShutdown', { operationId: message.operationId });
+      return;
+    }
+
+    if (message.kind === 'listing' || message.kind === 'endOfListing') {
+      this.handleListingFrame(message);
+      return;
+    }
+
+    const pending = this.pending.get(message.operationId);
+    if (pending) {
+      this.pending.delete(message.operationId);
+      pending.resolve(message);
+      return;
+    }
+
+    this.emitPlainEvent(message);
+  }
+
+  private handleListingFrame(message: Extract<FileTransferMessage, { kind: 'listing' | 'endOfListing' }>): void {
+    const pendingListing = this.pendingListings.get(message.operationId);
+
+    if (message.kind === 'listing') {
+      this.emit('listing', { operationId: message.operationId, entries: message.entries, first: message.first, last: message.last });
+      pendingListing?.entries.push(...message.entries);
+      return;
+    }
+
+    this.emit('endOfListing', { operationId: message.operationId, success: message.success });
+    if (!pendingListing) return;
+    this.pendingListings.delete(message.operationId);
+    if (pendingListing.entries.length === 0 && message.success) {
+      // Mechanical mimicry — see encodeUnknown0x7d3's doc comment.
+      this.connection.send(encodeUnknown0x7d3(message.operationId));
+    }
+    pendingListing.resolve({ entries: pendingListing.entries, success: message.success });
+  }
+
+  /** Anything that isn't correlated to a pending request/listing just gets surfaced as an event — see the class doc. */
+  private emitPlainEvent(message: FileTransferMessage): void {
+    switch (message.kind) {
+      case 'unknown0x7d3':
+        this.emit('unknown0x7d3', { operationId: message.operationId });
+        return;
+      case 'requestStat':
+        this.emit('requestStat', { operationId: message.operationId, path: message.path });
+        return;
+      case 'requestFileSize':
+        this.emit('requestFileSize', { operationId: message.operationId, path: message.path });
+        return;
+      case 'requestList':
+        this.emit('requestList', { operationId: message.operationId, path: message.path });
+        return;
+      case 'requestChunkRange':
+        this.emit('requestChunkRange', {
+          operationId: message.operationId,
+          startChunkIndex: message.startChunkIndex,
+          endChunkIndex: message.endChunkIndex,
+        });
+        return;
+      case 'transferComplete':
+        this.emit('transferComplete', { operationId: message.operationId });
+        return;
+      case 'pushChunkData':
+        this.emit('pushChunkData', { operationId: message.operationId, byteOffset: message.byteOffset, data: message.data });
+        return;
+      case 'pushComplete':
+        this.emit('pushComplete', { operationId: message.operationId });
+        return;
+      case 'pageLock':
+        this.emit('pageLock', { operationId: message.operationId, value: message.value });
+        return;
+      case 'pageLockAck':
+        this.emit('pageLockAck', { operationId: message.operationId, value: message.value });
+        return;
+      case 'ping':
+        this.emit('ping', { operationId: message.operationId });
+        return;
+      case 'pingAck':
+        this.emit('pingAck', { operationId: message.operationId });
+        return;
+      case 'dataUpdate':
+        this.emit('dataUpdate', { operationId: message.operationId, body: message.body });
+        return;
+      case 'unknown':
+        this.emit('unknown', { operationId: message.operationId, type: message.type, body: message.body });
+        return;
+      // fileStat/fileSize/fileTransferChunk arriving with nothing pending
+      // means a response showed up for an operationId nobody's awaiting
+      // (a stray retransmit, or a caller that stopped listening) — nothing
+      // useful to do with it, so it's dropped rather than given its own
+      // rarely-meaningful event.
+      default:
+        return;
+    }
+  }
+}
+
+interface FileTransferServerEvents extends EventMap {
+  connection: [FileTransferConnection];
+  error: [Error];
+}
+
+/**
+ * Accepts incoming FileTransfer connections and wraps each one — the
+ * responder half needed for peers that expect to be the one dialing out.
+ * Purely transport: this library does not yet implement the *listing/source*
+ * role (answering a peer's `RequestStat`/`RequestList`/`RequestChunkRange`
+ * with real data) — see `docs/FILETRANSFER_FINDINGS.md`'s note on the
+ * per-path `operationId` reuse a real server needs to handle. An accepted
+ * `FileTransferConnection` still surfaces a peer's requests as events
+ * (`requestStat`, `requestList`, etc.) so this can grow into a real source
+ * implementation later without changing the wire-level plumbing.
+ */
+export class FileTransferServer extends TypedEventEmitter<FileTransferServerEvents> {
+  private readonly server: FrameServer<FileTransferMessage>;
+
+  constructor(
+    private readonly ourDeviceId: DeviceId,
+    private readonly registry: ServiceRegistry = new ServiceRegistry(),
+  ) {
+    super();
+    this.server = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    this.server.on('connection', (raw) => {
+      this.emit('connection', new FileTransferConnection(raw));
+    });
+    this.server.on('error', (error) => this.emit('error', error));
+  }
+
+  /** Starts listening and resolves with the bound port (pass 0 for an OS-assigned ephemeral port). Registers FileTransfer in the shared registry under that port, same as every other `*Server.listen` here. */
+  async listen(port = 0): Promise<number> {
+    const boundPort = await this.server.listen(port);
+    this.registry.register(this.ourDeviceId, { serviceName: FILETRANSFER_SERVICE_NAME, port: boundPort });
+    return boundPort;
+  }
+
+  close(): Promise<void> {
+    this.registry.unregister(this.ourDeviceId, FILETRANSFER_SERVICE_NAME);
+    return this.server.close();
+  }
+}

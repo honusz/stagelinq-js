@@ -63,7 +63,10 @@
     "example:beatinfo": "tsx examples/beatinfo.ts",
     "example:timesync": "tsx examples/timesync.ts",
     "example:syncing": "tsx examples/syncing.ts",
-    "example:broadcast": "tsx examples/broadcast.ts"
+    "example:broadcast": "tsx examples/broadcast.ts",
+    "example:filetransfer-download": "tsx examples/filetransfer-download.ts",
+    "example:filetransfer-browse": "tsx examples/filetransfer-browse.ts",
+    "example:filetransfer-watch": "tsx examples/filetransfer-watch.ts"
   },
   "keywords": [
     "stagelinq",

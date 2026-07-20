@@ -1,12 +1,23 @@
-# FileTransfer investigation notes (working document, not yet implemented)
+# FileTransfer investigation notes (initial scaffolding now implemented)
 
-**Status:** research/discussion only — no code exists yet for this service.
-Unlike `docs/PROTOCOL.md`, which only records facts confirmed against real
-hardware, this file is deliberately a mix of solid findings and open
-theories, kept together so a fresh conversation can pick up the investigation
-without re-deriving everything already worked out. Once FileTransfer is
-actually implemented, the confirmed parts of this should be folded into
-`PROTOCOL.md` (matching every other service) and this file can go away.
+**Status:** `src/services/filetransfer/` now exists (`codec.ts`/`connection.ts`/
+`index.ts` + tests), covering every message shape documented as confirmed
+below — including several whose *meaning* is still a guess but whose byte
+shape isn't in question (`pageLock`, `ping`/`pingAck`, `dataUpdate`,
+`pushChunkData`/`pushComplete`, `unknown0x8`, `unknown0x7d3`). This is
+scaffolding for live testing, not a finished implementation: the push/write-back
+flow (3b below) is exposed as bare `sendPushChunkData`/`sendPushComplete`
+primitives with no policy built on top, since nothing here confirms what
+ends a real push's retry loop. Three example scripts exist to generate more
+real wire evidence against actual hardware: `examples/filetransfer-download.ts`
+(stat + full chunked read), `examples/filetransfer-browse.ts` (interactive
+`RequestList` traversal), and `examples/filetransfer-watch.ts` (poll-based
+change detection, flow 3a only). Unlike `docs/PROTOCOL.md`, which only
+records facts confirmed against real hardware, this file is deliberately a
+mix of solid findings and open theories — once live testing resolves more of
+the "Open questions" section below, the confirmed parts should move into
+`PROTOCOL.md` (matching every other service) and this file can shrink or go
+away.
 
 Captures referenced below:
 - `fw_old-FLTX-player-player.pcapng` — mixed session: browsing (`RequestList`/`Listing`), a `FileStat`/`FileSize` lookup, and a partial chunked read of `m.db` (non-sequential chunk order).
