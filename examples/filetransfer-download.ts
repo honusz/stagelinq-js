@@ -4,6 +4,28 @@
  * `src/peer.ts`) — same connection pattern as every other example.
  *
  *   pnpm example:filetransfer-download -- "/Engine Library/Database2/m.db"
+ *   pnpm example:filetransfer-download -- "/Engine Library/Database2/m.db" "Honusz (USB 1)"
+ *
+ * IMPORTANT: quote the path argument — without quotes, a shell splits it on
+ * every space and this script only ever sees the piece before the first
+ * one (e.g. just "/Engine"). Separately, and more subtly: `pnpm run
+ * <script> -- <args>` does NOT strip that `--` before it reaches this
+ * script's own `process.argv` — confirmed directly, see `scriptArgs()` in
+ * `./filetransfer-shared.ts`. An earlier version of this script read
+ * `process.argv[2]` directly, which silently picked up the literal
+ * string `"--"` as if it were the path whenever invoked exactly as this
+ * usage line recommends — that, not the space in "Engine Library", is
+ * what actually broke path parsing. Fixed by filtering `--` out in
+ * `scriptArgs()` rather than indexing `process.argv` directly.
+ *
+ * The path argument is a *subpath* under whichever top-level source this
+ * peer offers (e.g. a USB drive) — it does NOT start with the source's own
+ * name. That name isn't guessable, so this script discovers it first via
+ * an empty-path `RequestList` (see `resolveSourceName` in
+ * `./filetransfer-shared.ts`) and prepends it automatically. If more than
+ * one source is found, the first one is used unless a second argument
+ * names (or indexes) a specific one — the discovered list is printed
+ * either way.
  *
  * This exercises the most solid part of FileTransfer (see
  * docs/FILETRANSFER_FINDINGS.md): connect → `requestStat` → `requestFileSize`
@@ -21,19 +43,23 @@
 import { writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { Peer } from '../src/peer.js';
+import { buildSourcePath, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
 import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
 function requireTargetPath(): string {
-  const value = process.argv[2];
+  const value = scriptArgs()[0];
   if (!value) {
-    console.error('Usage: pnpm example:filetransfer-download -- "<path on a discovered peer, e.g. /Engine Library/Database2/m.db>"');
+    console.error(
+      'Usage: pnpm example:filetransfer-download -- "<subpath under a source, e.g. /Engine Library/Database2/m.db>" ["<source name or index>"]',
+    );
     process.exit(1);
   }
   return value;
 }
 
-const targetPath = requireTargetPath();
+const targetSubPath = requireTargetPath();
+const sourceSelector = scriptArgs()[1];
 
 /** Logs traffic this script isn't actively driving, but that's useful to see live while testing — same "watch and report" stance as syncing.ts's `unknown` handling. */
 function watchMiscTraffic(connection: FileTransferConnection, label: string): void {
@@ -106,7 +132,7 @@ async function downloadFile(connection: FileTransferConnection, path: string, la
   connection.sendTransferComplete(operationId);
   console.log(`  sent TransferComplete for operationId ${operationId}.`);
 
-  const outputPath = `./${basename(path)}`;
+  const outputPath = `downloads/${basename(path)}`;
   await writeFile(outputPath, Buffer.concat(chunks));
   console.log(`  saved to ${outputPath}`);
 }
@@ -114,7 +140,7 @@ async function downloadFile(connection: FileTransferConnection, path: string, la
 async function main(): Promise<void> {
   const peer = new Peer({ shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
-  console.log(`Target path: ${targetPath}`);
+  console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);
   fileTransferServer.on('connection', (connection) => {
@@ -143,7 +169,9 @@ async function main(): Promise<void> {
     FileTransferConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
       .then(async (connection) => {
         watchMiscTraffic(connection, discovered.deviceName);
-        await downloadFile(connection, targetPath, discovered.deviceName);
+        const sourceName = await resolveSourceName(connection, discovered.deviceName, sourceSelector);
+        const fullPath = buildSourcePath(sourceName, targetSubPath);
+        await downloadFile(connection, fullPath, discovered.deviceName);
       })
       .catch((error: unknown) => {
         console.error(`  FileTransfer session with ${discovered.deviceName} failed:`, error);

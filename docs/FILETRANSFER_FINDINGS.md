@@ -287,6 +287,28 @@ listing of a nonexistent path or an ejected volume — directly analogous to
 pure sentinel, but neither participant reached a confirmed conclusion —
 worth keeping in mind as an alternate reading, not adopting outright.
 
+**CONFIRMED — `EndOfListing` does not reliably arrive *after* the `Listing`
+message(s) it terminates.** This doc's older four-capture evidence already
+flagged "before/after ordering inconsistency" as an open question (see
+below); it's now directly confirmed against a real, ordinary single-level
+`RequestList` — not just the earlier ambiguous multi-message case. Capture:
+`fltx-listrequest.pcapng`, an SC6000 answering `RequestList("/HONUSZ (USB
+1)")` (operationId 2): the device sent a **successful `EndOfListing` first**,
+then the one real `Listing` entry (`"Engine Library"`) for that same
+operationId *afterward*. A naive implementation that resolves/finalizes on
+`EndOfListing`'s arrival (as this library's own `FileTransferConnection`
+originally did) throws the real data away the moment it shows up a beat
+later — this was reported live as "browsing into a subfolder shows empty,
+even though the capture proves the device sent real data." Fixed by relying
+on `Listing`'s own `last` flag (not `EndOfListing`'s position on the wire)
+to know a listing is complete, and only resolving once *both* "a `last`
+`Listing` has been seen" and "`EndOfListing` has been seen" are true,
+regardless of order — see `FileTransferConnection.handleListingFrame`'s doc
+comment for the full reasoning, including why a *failing* `EndOfListing` is
+still treated as immediately authoritative (no real evidence of a failure
+being followed by real entries, and waiting for a `last` `Listing` that's
+never coming would just hang).
+
 The name itself still isn't fully certain (this doc's older four-capture
 evidence already showed inconsistent before/after `Listing`
 ordering, and mhite's own implementation notes calling it
@@ -971,10 +993,16 @@ changes":
   Required acknowledgment after a `Listing` response (omitting it
   makes a real player retry the listing request forever); flag byte is
   success (`1`)/not-found (`0`). See the full writeup above. What's still
-  open: the exact name (this doc's own older-capture evidence of
-  before/after `Listing` ordering inconsistency isn't fully
-  explained by "always sent right after"), and whether the trailing `u64`
-  really is a `127.255.255.255`-style sentinel or something else.
+  open: the exact name, and whether the trailing `u64` really is a
+  `127.255.255.255`-style sentinel or something else.
+- ~~**`EndOfListing`/`Listing` before/after ordering**~~ — **RESOLVED, and
+  it matters for implementation.** Not just an inconsistency in old
+  evidence — confirmed directly (`fltx-listrequest.pcapng`) that a real
+  `EndOfListing` can arrive *before* the `Listing` data it terminates, for
+  an ordinary single-level browse, not just some multi-message edge case.
+  A correct client can't treat `EndOfListing`'s arrival as "safe to
+  resolve now" — see the full writeup above and
+  `FileTransferConnection.handleListingFrame`'s doc comment for the fix.
 - **`PushComplete` (0x7d8) — general "pause this operationId" vs.
   "end of push batch."** This doc's own fw5.0.3 evidence only shows it
   immediately after a `PushChunkData` run; an older-firmware capture from

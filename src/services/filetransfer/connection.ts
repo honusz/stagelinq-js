@@ -84,6 +84,10 @@ interface PendingRequest {
 
 interface PendingListing {
   entries: { name: string; isDirectory: boolean }[];
+  /** Set once a `Listing` message with `last === true` has arrived — see `handleListingFrame`'s doc comment for why this, not `EndOfListing`'s arrival, is what actually signals "no more entries coming." */
+  sawFinalListing: boolean;
+  /** `undefined` until `EndOfListing` arrives (in either order relative to `Listing`) — see `handleListingFrame`. */
+  endOfListingSuccess: boolean | undefined;
   resolve: (result: ListResult) => void;
   reject: (error: Error) => void;
 }
@@ -204,16 +208,19 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
 
   /**
    * Lists a path's children (an empty `path` lists the root). Aggregates
-   * every `Listing` message for `operationId` until `last`, then waits for
-   * the required `EndOfListing` before resolving — see
-   * `docs/FILETRANSFER_FINDINGS.md`'s writeup of why `EndOfListing` can't
-   * be skipped. If the listing comes back empty, this also sends the
-   * `unknown0x7d3` acknowledgment automatically, mirroring every real
-   * capture with an empty listing (see `encodeUnknown0x7d3`'s doc comment).
+   * every `Listing` message for `operationId` until one arrives with
+   * `last === true`, and separately waits for `EndOfListing` — resolving
+   * once *both* have been seen, regardless of which order they arrive in.
+   * See `handleListingFrame`'s doc comment for why the ordering tolerance
+   * is necessary (confirmed directly against a real single-level
+   * `RequestList`, not just a theoretical concern). If the listing comes
+   * back empty, this also sends the `unknown0x7d3` acknowledgment
+   * automatically, mirroring every real capture with an empty listing
+   * (see `encodeUnknown0x7d3`'s doc comment).
    */
   requestList(operationId: number, path: string): Promise<ListResult> {
     const result = new Promise<ListResult>((resolve, reject) => {
-      this.pendingListings.set(operationId, { entries: [], resolve, reject });
+      this.pendingListings.set(operationId, { entries: [], sawFinalListing: false, endOfListingSuccess: undefined, resolve, reject });
     });
     this.connection.send(encodeRequestList(operationId, path));
     return result;
@@ -347,23 +354,67 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
     this.emitPlainEvent(message);
   }
 
+  /**
+   * `EndOfListing` does NOT reliably arrive after the `Listing` message(s)
+   * it terminates — confirmed directly against a real single-level
+   * `RequestList` (see `docs/FILETRANSFER_FINDINGS.md`'s "EndOfListing"
+   * writeup): the device sent a successful `EndOfListing` for an
+   * operationId *before* sending the one real `Listing` entry
+   * ("Engine Library") for that same operationId. An earlier version of
+   * this method treated `EndOfListing`'s arrival as the trigger to resolve
+   * and delete the pending request — against that real ordering, it
+   * resolved with zero entries (and wrongly sent `unknown0x7d3`, as if the
+   * listing were genuinely empty) before the real data even showed up,
+   * which silently discarded it when it arrived a moment later. That's
+   * exactly the "browsing a subfolder shows empty" bug this fixes.
+   *
+   * The fix: don't treat either message's arrival, alone, as authoritative.
+   * A `Listing` message already carries its own completeness signal
+   * (`last`), independent of `EndOfListing`'s position on the wire — so
+   * this waits for *both* "a `Listing` with `last === true` has been seen"
+   * and "`EndOfListing` has been seen" before resolving, regardless of
+   * which happens first. The one exception: a failing `EndOfListing`
+   * (`success: false`, e.g. a nonexistent path or a vanished device) is
+   * treated as immediately authoritative — there's no real capture
+   * evidence of a failure being followed by real entries, and waiting
+   * forever for a `last` `Listing` that will never come would just hang.
+   */
   private handleListingFrame(message: Extract<FileTransferMessage, { kind: 'listing' | 'endOfListing' }>): void {
     const pendingListing = this.pendingListings.get(message.operationId);
 
     if (message.kind === 'listing') {
       this.emit('listing', { operationId: message.operationId, entries: message.entries, first: message.first, last: message.last });
-      pendingListing?.entries.push(...message.entries);
+      if (!pendingListing) return;
+      pendingListing.entries.push(...message.entries);
+      if (message.last) pendingListing.sawFinalListing = true;
+      this.maybeFinishListing(message.operationId, pendingListing);
       return;
     }
 
     this.emit('endOfListing', { operationId: message.operationId, success: message.success });
     if (!pendingListing) return;
-    this.pendingListings.delete(message.operationId);
-    if (pendingListing.entries.length === 0 && message.success) {
-      // Mechanical mimicry — see encodeUnknown0x7d3's doc comment.
-      this.connection.send(encodeUnknown0x7d3(message.operationId));
+    pendingListing.endOfListingSuccess = message.success;
+    if (!message.success) {
+      this.finishListing(message.operationId, pendingListing);
+      return;
     }
-    pendingListing.resolve({ entries: pendingListing.entries, success: message.success });
+    this.maybeFinishListing(message.operationId, pendingListing);
+  }
+
+  private maybeFinishListing(operationId: number, pendingListing: PendingListing): void {
+    if (pendingListing.sawFinalListing && pendingListing.endOfListingSuccess !== undefined) {
+      this.finishListing(operationId, pendingListing);
+    }
+  }
+
+  private finishListing(operationId: number, pendingListing: PendingListing): void {
+    this.pendingListings.delete(operationId);
+    const success = pendingListing.endOfListingSuccess ?? false;
+    if (pendingListing.entries.length === 0 && success) {
+      // Mechanical mimicry — see encodeUnknown0x7d3's doc comment.
+      this.connection.send(encodeUnknown0x7d3(operationId));
+    }
+    pendingListing.resolve({ entries: pendingListing.entries, success });
   }
 
   /** Anything that isn't correlated to a pending request/listing just gets surfaced as an event — see the class doc. */

@@ -198,6 +198,63 @@ describe('FileTransferConnection / FileTransferServer (real TCP over loopback)',
     ]);
   });
 
+  it('requestList still resolves with the real entries when EndOfListing arrives BEFORE the Listing it terminates (real capture: fltx-listrequest.pcapng)', async () => {
+    // Real bytes from a live RequestList("/HONUSZ (USB 1)") against an
+    // SC6000: the device sent a successful EndOfListing for this
+    // operationId, THEN the one real Listing entry ("Engine Library") —
+    // reversed from the "normal" order every synthetic test above uses.
+    // This is exactly the bug the user hit: browsing a real subfolder
+    // showed "(empty)" even though the capture proves the device did send
+    // real data, just out of order. See handleListingFrame's doc comment.
+    const endOfListingFrame = Buffer.from('00000019666c74780000000200000002010000770000000000ffffffff', 'hex');
+    const listingFrame = Buffer.from(
+      '00000033666c74780000000200000003000000010000001c0045006e00670069006e00650020004c006900620072006100720079010101',
+      'hex',
+    );
+
+    const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    rawServers.push(rawServer);
+    const port = await rawServer.listen(0);
+    const acceptedPromise = waitForEvent<FrameConnection<FileTransferMessage>>(rawServer, 'connection');
+
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    const acceptedRaw = await acceptedPromise;
+    rawConnections.push(acceptedRaw);
+
+    acceptedRaw.on('frame', (message) => {
+      if (message.kind === 'requestList' && message.operationId === 2) {
+        acceptedRaw.send(endOfListingFrame); // EndOfListing arrives FIRST, per the real capture
+        acceptedRaw.send(listingFrame); // ...then the real Listing data
+      }
+    });
+
+    const result = await client.requestList(2, '/HONUSZ (USB 1)');
+    expect(result.success).toBe(true);
+    expect(result.entries).toEqual([{ name: 'Engine Library', isDirectory: true }]);
+  });
+
+  it('a failing EndOfListing resolves immediately without waiting for a Listing that will never come', async () => {
+    const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    rawServers.push(rawServer);
+    const port = await rawServer.listen(0);
+    const acceptedPromise = waitForEvent<FrameConnection<FileTransferMessage>>(rawServer, 'connection');
+
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    const acceptedRaw = await acceptedPromise;
+    rawConnections.push(acceptedRaw);
+
+    acceptedRaw.on('frame', (message) => {
+      if (message.kind === 'requestList') {
+        acceptedRaw.send(rawFrame(message.operationId, 0x2, endOfListingBody(false)));
+      }
+    });
+
+    const result = await client.requestList(3, '/gone');
+    expect(result).toEqual({ success: false, entries: [] });
+  });
+
   it('sends the unknown0x7d3 acknowledgment automatically after an empty, successful listing', async () => {
     const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
     rawServers.push(rawServer);

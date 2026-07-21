@@ -4,7 +4,19 @@
  * orchestration layer (see `src/peer.ts`) — same connection pattern as
  * every other example.
  *
- *   pnpm example:filetransfer-watch -- "/Engine Library/Database2/m.db" [intervalMs]
+ *   pnpm example:filetransfer-watch -- "/Engine Library/Database2/m.db" [intervalMs] ["<source name or index>"]
+ *
+ * IMPORTANT: quote the path argument — an unquoted path gets split by the
+ * shell on every space. Also see `scriptArgs()` in `./filetransfer-shared.ts`
+ * for a separate, subtler bug this and the download script both used to
+ * have: `pnpm run <script> -- <args>` doesn't strip that `--` before it
+ * reaches `process.argv`, so reading `process.argv[2]` directly (as an
+ * earlier version of this script did) silently read the literal `"--"`
+ * token as if it were the path. The path argument is also a *subpath*
+ * under whichever top-level source this peer offers (e.g. a USB drive),
+ * not a path starting with the source's own name; that name is discovered
+ * automatically via an empty-path `RequestList` (see `resolveSourceName`)
+ * and prepended for you.
  *
  * This is deliberately the *pull* half of "retrieving updates" from
  * docs/FILETRANSFER_FINDINGS.md's flow 3a, not the push-your-own-writes
@@ -28,20 +40,24 @@
  * poll.
  */
 import { Peer } from '../src/peer.js';
+import { buildSourcePath, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
 import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
 function requireTargetPath(): string {
-  const value = process.argv[2];
+  const value = scriptArgs()[0];
   if (!value) {
-    console.error('Usage: pnpm example:filetransfer-watch -- "<path on a discovered peer, e.g. /Engine Library/Database2/m.db>" [pollIntervalMs]');
+    console.error(
+      'Usage: pnpm example:filetransfer-watch -- "<subpath under a source, e.g. /Engine Library/Database2/m.db>" [pollIntervalMs] ["<source name or index>"]',
+    );
     process.exit(1);
   }
   return value;
 }
 
-const targetPath = requireTargetPath();
-const pollIntervalMs = Number(process.argv[3] ?? 5000);
+const targetSubPath = requireTargetPath();
+const pollIntervalMs = Number(scriptArgs()[1] ?? 5000);
+const sourceSelector = scriptArgs()[2];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -86,7 +102,7 @@ async function watchFile(connection: FileTransferConnection, path: string, label
 async function main(): Promise<void> {
   const peer = new Peer({ shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
-  console.log(`Target path: ${targetPath}`);
+  console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);
   fileTransferServer.on('connection', (connection) => {
@@ -112,7 +128,9 @@ async function main(): Promise<void> {
         );
         connection.on('deviceShutdown', ({ operationId }) => console.log(`  !! [${discovered.deviceName}] DeviceShutdown on operationId ${operationId}`));
         connection.on('error', (error) => console.error(`  FileTransfer connection error (${discovered.deviceName}):`, error.message));
-        await watchFile(connection, targetPath, discovered.deviceName);
+        const sourceName = await resolveSourceName(connection, discovered.deviceName, sourceSelector);
+        const fullPath = buildSourcePath(sourceName, targetSubPath);
+        await watchFile(connection, fullPath, discovered.deviceName);
       })
       .catch((error: unknown) => {
         console.error(`  FileTransfer session with ${discovered.deviceName} failed:`, error);
