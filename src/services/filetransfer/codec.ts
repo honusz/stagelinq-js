@@ -122,14 +122,42 @@ export type FileTransferMessage =
   /** Same wire shape as `fileTransferChunk`, but request-coded and sent by a consumer writing its own changes back to a source it doesn't own the disk for. See the findings doc — this direction is still the least-confirmed part of the protocol. */
   | { kind: 'pushChunkData'; operationId: number; byteOffset: bigint; data: Buffer }
   | { kind: 'pushComplete'; operationId: number }
-  /** Request-coded; `value` toggles rapidly (observed 0/1 pairs, sub-millisecond gaps) clustered around chunk fetches. Purpose still a guess — see the findings doc. */
+  /**
+   * Request-coded; sent by whichever side is watching a file to announce
+   * its own lock state — RESOLVED against real captures (see the findings
+   * doc): `value = 1` means "unlocked" (ready to receive updates), `0`
+   * means "locked" (e.g. a local reader currently has the file open).
+   * Confirmed twice in a real capture: the sender's `RequestChunkRange`
+   * calls for a `DataUpdate`-announced range follow its own `PageLock(1)`
+   * by single-digit milliseconds. The frequent rapid 0/1 toggling seen
+   * elsewhere (sub-millisecond gaps, no chunk fetch nearby) is a separate,
+   * near-continuous background signal — plausibly reflecting the sender's
+   * own local database being read by something else entirely (e.g. its
+   * own UI) — not something that brackets each individual chunk read.
+   */
   | { kind: 'pageLock'; operationId: number; value: number }
   | { kind: 'pageLockAck'; operationId: number; value: number }
   /** 8-byte zero body; answered by `pingAck`. Looks like a per-operation liveness/keepalive, not confirmed. */
   | { kind: 'ping'; operationId: number }
   | { kind: 'pingAck'; operationId: number }
-  /** Body observed at 32+ bytes, meaning still unresolved (two contradictory theories — "file grew" vs. "N items outstanding" — see the findings doc), so this is exposed raw rather than partially decoded. */
-  | { kind: 'dataUpdate'; operationId: number; body: Buffer }
+  /**
+   * `[u64 count][count x (u64 startChunkIndex, u64 endChunkIndex)][u64
+   * currentFileSize]` — RESOLVED against 39/39 real frames (see the
+   * findings doc): `ranges` names genuine chunk-index spans the sender has
+   * available (not arbitrary — they line up with real table/page
+   * locations, e.g. a file's header chunk plus a specific table's leaf
+   * pages), and `currentFileSize` is the watched file's real current byte
+   * size, confirmed against actual on-disk files. **This message's mere
+   * arrival is not the fetch trigger** — a real sender re-announces the
+   * identical `DataUpdate` every ~100-150ms for as long as the receiver
+   * stays "locked" (see the `pageLock` case above). The real trigger is
+   * the receiver's own transition to "unlocked" (`PageLock(1)`): confirmed
+   * twice in a real capture, the receiver requests exactly the most
+   * recently announced ranges within single-digit milliseconds of sending
+   * that. See `FileTransferConnection`'s class doc and
+   * `examples/filetransfer-watch.ts` for the confirmed implementation.
+   */
+  | { kind: 'dataUpdate'; operationId: number; ranges: { startChunkIndex: bigint; endChunkIndex: bigint }[]; currentFileSize: bigint }
   /** Sent once per still-open operationId when the backing device disappears (e.g. a USB drive ejected). No body. */
   | { kind: 'deviceShutdown'; operationId: number }
   | { kind: 'unknown'; operationId: number; type: number; body: Buffer };
@@ -331,6 +359,21 @@ function decodeChunkBody(body: ByteReader): { byteOffset: bigint; data: Buffer }
 }
 
 /**
+ * Decodes a `DataUpdate` body: `[u64 count][count x (u64 startChunkIndex,
+ * u64 endChunkIndex)][u64 currentFileSize]` — see the `dataUpdate` case in
+ * {@link FileTransferMessage} for the evidence behind this shape.
+ */
+function decodeDataUpdateBody(operationId: number, body: ByteReader): FileTransferMessage {
+  const count = Number(body.readUInt64());
+  const ranges: { startChunkIndex: bigint; endChunkIndex: bigint }[] = [];
+  for (let i = 0; i < count; i++) {
+    ranges.push({ startChunkIndex: body.readUInt64(), endChunkIndex: body.readUInt64() });
+  }
+  const currentFileSize = body.readUInt64();
+  return { kind: 'dataUpdate', operationId, ranges, currentFileSize };
+}
+
+/**
  * Decodes exactly one FileTransfer message from `reader`. After ruling out
  * the connection handshake, every other frame shares the same outer
  * envelope (`[u32 outerLen]['fltx'][operationId][type][body]` — see
@@ -378,7 +421,7 @@ export function decodeFileTransferMessage(reader: ByteReader): FileTransferMessa
       return { kind: 'fileTransferChunk', operationId, byteOffset, data };
     }
     case FileTransferMessageType.DataUpdate:
-      return { kind: 'dataUpdate', operationId, body: body.readBytes(body.remaining) };
+      return decodeDataUpdateBody(operationId, body);
     case FileTransferMessageType.PageLockAck: {
       body.readUInt8(); // flag, always seen as 1
       const value = body.readUInt32();

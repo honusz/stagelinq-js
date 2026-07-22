@@ -52,6 +52,13 @@ function endOfListingBody(success: boolean): Buffer {
   return new ByteWriter().writeUInt8(success ? 1 : 0).writeUInt32(0).writeUInt64(0x7fffffffffffffffn).toBuffer();
 }
 
+/** `[u64 count][count x (u64 startChunkIndex, u64 endChunkIndex)][u64 currentFileSize]` — see `docs/FILETRANSFER_FINDINGS.md`'s `DataUpdate` writeup. */
+function dataUpdateBody(ranges: [bigint, bigint][], currentFileSize: bigint): Buffer {
+  const writer = new ByteWriter().writeUInt64(BigInt(ranges.length));
+  for (const [start, end] of ranges) writer.writeUInt64(start).writeUInt64(end);
+  return writer.writeUInt64(currentFileSize).toBuffer();
+}
+
 describe('FileTransferConnection / FileTransferServer (real TCP over loopback)', () => {
   const wrappedConnections: FileTransferConnection[] = [];
   const rawConnections: FrameConnection<FileTransferMessage>[] = [];
@@ -169,6 +176,40 @@ describe('FileTransferConnection / FileTransferServer (real TCP over loopback)',
     const result = await client.requestChunk(0x68, 6232n);
     expect(result.byteOffset).toBe(6232n * 65536n);
     expect(result.data).toEqual(data);
+  });
+
+  it("requestChunk still resolves correctly when a PageLockAck for the same operationId arrives first (real bug: sendPageLock + requestChunk both run concurrently on one watch operationId)", async () => {
+    const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    rawServers.push(rawServer);
+    const port = await rawServer.listen(0);
+    const acceptedPromise = waitForEvent<FrameConnection<FileTransferMessage>>(rawServer, 'connection');
+
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    const acceptedRaw = await acceptedPromise;
+    rawConnections.push(acceptedRaw);
+
+    const data = Buffer.alloc(65536, 0x99);
+    acceptedRaw.on('frame', (message) => {
+      if (message.kind === 'pageLock') {
+        // Reply to the lock announcement first, on the SAME operationId
+        // the caller is about to requestChunk on — this is exactly what a
+        // real device does (PageLockAck often beats the real chunk
+        // response back). Before the fix, this stole the pending slot
+        // requestChunk's awaitOperation had just registered.
+        acceptedRaw.send(rawFrame(message.operationId, 0x7, new ByteWriter().writeUInt8(1).writeUInt32(message.value).toBuffer()));
+      }
+      if (message.kind === 'requestChunkRange') {
+        acceptedRaw.send(rawFrame(message.operationId, 0x5, chunkBody(0n, data)));
+      }
+    });
+
+    const pageLockAckPromise = waitForEvent<{ operationId: number; value: number }>(client, 'pageLockAck');
+    client.sendPageLock(2, 1);
+    const result = await client.requestChunk(2, 0n);
+
+    expect(await pageLockAckPromise).toEqual({ operationId: 2, value: 1 });
+    expect(result).toEqual({ byteOffset: 0n, data });
   });
 
   it('requestList aggregates multiple Listing messages and resolves once EndOfListing arrives', async () => {
@@ -314,19 +355,26 @@ describe('FileTransferConnection / FileTransferServer (real TCP over loopback)',
 
     const pingPromise = waitForEvent<{ operationId: number }>(client, 'ping');
     const pageLockPromise = waitForEvent<{ operationId: number; value: number }>(client, 'pageLock');
-    const dataUpdatePromise = waitForEvent<{ operationId: number; body: Buffer }>(client, 'dataUpdate');
+    const dataUpdatePromise = waitForEvent<{ operationId: number; ranges: { startChunkIndex: bigint; endChunkIndex: bigint }[]; currentFileSize: bigint }>(
+      client,
+      'dataUpdate',
+    );
     const pushChunkDataPromise = waitForEvent<{ operationId: number; byteOffset: bigint; data: Buffer }>(client, 'pushChunkData');
     const unknownPromise = waitForEvent<{ operationId: number; type: number; body: Buffer }>(client, 'unknown');
 
     acceptedRaw.send(rawFrame(140, 0x7da, new ByteWriter().writeUInt64(0n).toBuffer()));
     acceptedRaw.send(rawFrame(146, 0x7d9, new ByteWriter().writeUInt32(1).toBuffer()));
-    acceptedRaw.send(rawFrame(146, 0x6, Buffer.alloc(32, 0xab)));
+    acceptedRaw.send(rawFrame(146, 0x6, dataUpdateBody([[0n, 0n]], 1_531_904n)));
     acceptedRaw.send(rawFrame(50, 0x7d7, chunkBody(0n, Buffer.from('pushed'))));
     acceptedRaw.send(rawFrame(1, 0x0, Buffer.from('bogus')));
 
     expect(await pingPromise).toEqual({ operationId: 140 });
     expect(await pageLockPromise).toEqual({ operationId: 146, value: 1 });
-    expect(await dataUpdatePromise).toEqual({ operationId: 146, body: Buffer.alloc(32, 0xab) });
+    expect(await dataUpdatePromise).toEqual({
+      operationId: 146,
+      ranges: [{ startChunkIndex: 0n, endChunkIndex: 0n }],
+      currentFileSize: 1_531_904n,
+    });
     expect(await pushChunkDataPromise).toEqual({ operationId: 50, byteOffset: 0n, data: Buffer.from('pushed') });
     expect(await unknownPromise).toEqual({ operationId: 1, type: 0x0, body: Buffer.from('bogus') });
   });

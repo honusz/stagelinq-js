@@ -11,8 +11,9 @@ primitives with no policy built on top, since nothing here confirms what
 ends a real push's retry loop. Three example scripts exist to generate more
 real wire evidence against actual hardware: `examples/filetransfer-download.ts`
 (stat + full chunked read), `examples/filetransfer-browse.ts` (interactive
-`RequestList` traversal), and `examples/filetransfer-watch.ts` (poll-based
-change detection, flow 3a only). One real (if minimal) piece of source-role
+`RequestList` traversal), and `examples/filetransfer-watch.ts` (mirrors a file locally and keeps it
+updated live via the confirmed `PageLock`/`DataUpdate` lock-gated flow —
+see below — flow 3a only). One real (if minimal) piece of source-role
 behavior now exists: any accepted `FileTransferConnection` auto-answers a
 peer's own `RequestList` with an empty, correctly-shaped `Listing` +
 `EndOfListing` — per this doc's own "EndOfListing is required" finding, an
@@ -98,7 +99,7 @@ enum Response {
   Listing = 0x3,  // CONFIRMED — renamed from SourceLocations; it's a general ls/readdir-style listing (of a path's children, not just top-level sources), see RequestList below
   FileSize = 0x4,   // CONFIRMED
   FileTransferChunk = 0x5,// CONFIRMED (older, single-chunk-per-round-trip path)
-  DataUpdate = 0x6,       // NOW CONFIRMED — see below (fw5.0.3 capture)
+  DataUpdate = 0x6,       // RESOLVED — body is [count][chunk ranges][currentFileSize]; announces available updates, but the sender's own PageLock(1)/"unlocked" transition is the actual fetch trigger, not DataUpdate's arrival, see below
   PageLockAck = 0x7,        // renamed from WalModeAck; see PageLock below
   Unknown0x8 = 0x8,         // renamed from Unknown0, just to disambiguate by hex code; shape fully confirmed, semantics still unknown (independently unresolved in an external implementation too)
   DeviceShutdown = 0x9,   // NOW CONFIRMED, name holds up — see below (fw5.0.3 eject capture)
@@ -115,7 +116,7 @@ enum Request {
   TransferComplete = 0x7d6,   // CONFIRMED — empty body, seen 44x in fw5.0.3 capture
   PushChunkData = 0x7d7,      // NEW, fw5.0.3 — CONFIRMED: consumer writes back modified db pages to source owner, see below
   PushComplete = 0x7d8,       // NEW, fw5.0.3 — renamed from initial "ChunkFlush" guess; empty body. fw5.0.3 evidence ties it to end of a PushChunkData run; older-firmware evidence (external thread) suggests a broader "pause this operationId" signal — see below. Possible further-rename candidate given that broader evidence, not acted on yet
-  PageLock = 0x7d9,            // renamed from WalMode; toggling behavior (932 sub-millisecond 1/0 pairs clustered per chunk fetch in the fw5.0.3 capture) doesn't fit literal SQLite WAL-journal-mode semantics, so the old name was likely misleading — "PageLock" better matches current best guess (per-page lock/unlock), though this is still a guess, not confirmed; see below
+  PageLock = 0x7d9,            // RESOLVED — renamed from WalMode; value=1 sent by the receiver means "unlocked, ready for updates", 0 means "locked"; this is the confirmed trigger for fetching a DataUpdate-announced range (single-digit-millisecond correlation, confirmed twice), see below
   Ping = 0x7da,                // NEW, fw5.0.3 — 8-byte zero body, answered by PingAck(0xa)
 }
 ```
@@ -443,6 +444,54 @@ the hood — but neither this doc nor the external thread has anything that
 cleanly distinguishes "lock/unlock a page" from "pause/resume a transfer."
 Recording both readings rather than picking one.
 
+**`PageLock`/`0x7` — RESOLVED: it's the lock-gated update trigger, and it
+picks a winner between the two theories above.** Confirmed against
+`fltx-player-player-op24.pcapng` by tracing the exact lock-state
+transitions around two separate `DataUpdate` episodes on the same
+long-lived `operationId` (36):
+
+- **Episode 1:** the last `PageLock` value the receiver (`.83`) had sent
+  before the episode was `0` (at 16.118s). 32 seconds of total silence
+  follow. At 48.3738s the source starts re-sending an **identical**
+  `DataUpdate` (`pairs=[(0,0),(18,18)]`) roughly every 130ms, for 6 seconds
+  straight, while the receiver's last-announced state is still `0`. Then 4
+  more seconds of silence. At 58.2627s the receiver sends `PageLock(1)`,
+  gets the ack 0.6ms later, and **4.4ms after that** sends
+  `RequestChunkRange` for exactly chunk 0 and exactly chunk 18 — the two
+  ranges the `DataUpdate` had been announcing the whole time.
+- **Episode 2, even cleaner:** a single `DataUpdate` at 139.3152s announces
+  `pairs=[(0,1),(16,19),(21,22)]` — no retries this time. 10 seconds of
+  total silence follow. At 149.2566s the receiver sends `PageLock(1)`, gets
+  the ack 0.4ms later, and **5.4ms after that** requests chunks 0, 1, 21,
+  and 18 — every one of them inside an announced range.
+
+This resolves the confusion in the "Live-tested confirmation" section
+below about a "multi-second unexplained gap" between a `DataUpdate` burst
+and the matching chunk read: there's nothing unexplained about it — the
+gap is simply how long the receiver stayed locked. The instant it
+unlocks, the fetch is genuinely synchronous (single-digit milliseconds,
+not a coincidence, confirmed twice). This also settles which `PageLock`
+theory above is right: **`value = 1` sent by the receiver means
+"unlocked, ready for updates"; `value = 0` means "locked"** (plausibly
+"a local reader currently has this file open," matching the "per-page
+lock/unlock" reading's mechanism more than the coarser "pause the whole
+transfer" reading, though the exact trigger for *why* a real player locks
+isn't confirmed — only that unlocking is what releases pending updates).
+The separately-observed near-continuous 0/1 toggling (sub-millisecond
+gaps, hundreds of times per capture, no chunk fetch nearby) is real too,
+and is best read as the sender's own local database being read by
+something unrelated to this network exchange (its own UI browsing the
+library) — the lock state genuinely does flip that often, it's just not
+what the `RequestChunkRange` burst was waiting on in these two episodes.
+`FileTransferConnection`'s `pageLock`/`pageLockAck` events and
+`sendPageLock` are unchanged by this finding (the byte shape was already
+right); only the *meaning* of the value was open. `examples/filetransfer-watch.ts`
+now implements the confirmed flow directly: download once, send
+`PageLock(1)`, and on each `dataUpdate` event (while unlocked) immediately
+fetch and merge the announced ranges into the local mirror — see that
+file's own doc comment for the full implementation, including an
+interactive "lock"/"unlock" demonstration of the other half.
+
 **`Unknown0x7d3`** — reconsidered. Always an **empty-body** request,
 sent immediately after an empty `Listing` response (`count=0`) that
 itself followed an `EndOfListing`. Reads as "acknowledge an empty directory
@@ -451,38 +500,95 @@ guess, but the old doc's link between `Unknown0x7d3` and `PageLock` should be
 dropped. (One instance in the big fw5.0.3 capture; many more consistent
 instances in the source-ejection capture — see full writeup below.)
 
-**`DataUpdate` (0x6) — confirmed, but revise the "growth notification"
-theory down to "plausible in one case, contradicted in another."** Body is
-32 bytes in the simple case, growing to 48+ bytes when reporting more than
-one pending range. In the big fw5.0.3 capture's db-load watch (operationId
-146, see below), the trailing 4 bytes did increment by exactly `0x1000`
-(4096) between successive sends while more distinct pages were being
-requested — consistent with a per-page growth counter. **But** in the
-small-file push loop on operationId 148 (also detailed below), the exact
-same 32-byte body was repeated **unchanged across all ~43 sends** over 21
-seconds, while the *same single push* was being retried the whole time with
-no new data. That's hard to square with "file grew to a new size" — it
-reads more like "N items still outstanding/unacknowledged," which would
-explain both cases: it climbs when the backlog genuinely grows (146), and
-sits flat at whatever count is still pending (148, always `1`: the one
-unacknowledged push). Full field layout still not reverse engineered beyond
-this outstanding-count theory; not confident enough yet to pick one reading
-over the other.
+**`DataUpdate` (0x6) — RESOLVED.** Body structure, confirmed against every
+single `DataUpdate` frame in `fw5_0_3-player-player_remote_source-source-plays.pcapng`
+(39/39 frames matched, 0 exceptions) by reassembling both TCP directions
+and parsing the raw bytes directly: `[u64 count][count × (u64
+startChunkIdx, u64 endChunkIdx)][u64 currentFileSize]`. This was prompted
+by the user's own byte-level read of three real examples (reproduced
+below in the original hand-annotated form, which is what led to checking
+this systematically):
 
-**Close look at operationId 146 (db read, not write) also weakens the
-"`DataUpdate` triggers a pull" theory.** Sequence: `RequestFileSize`
-→ `RequestChunkRange` for chunk 0 → **three `DataUpdate`s arrive with no
-`FileTransferChunk` in between** (over ~200ms) → then a full second later,
-`.83` re-sends the *identical* `RequestChunkRange` for chunk 0 again, and
-only then gets a real `FileTransferChunk` back. That doesn't look like
-"`DataUpdate` tells you new data is ready, go fetch it" — it looks more
-like `.84` was just slow to answer the very first chunk request on a
-freshly-opened operationId (maybe first-open/mmap cost) and sent
-`DataUpdate` as filler/keepalive while the caller ended up retrying. Chunks
-1 and 2 after that came back immediately, no delay, no intervening
-`DataUpdate`. Worth keeping in mind: **retrying an unanswered
-`RequestChunkRange` may just be a required part of a correct client**, not
-a sign of something wrong.
+```
+// count=1, one range (chunk 0–0), trailing = 188,416
+0x00,0x00,0x00,0x2c,            // outerLen
+0x66,0x6c,0x74,0x78,            // 'fltx'
+0x00,0x00,0x00,0x32,            // operationId = 50
+0x00,0x00,0x00,0x06,            // type = DataUpdate
+0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,  // count = 1
+0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,  // range[0].start = 0
+0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,  // range[0].end = 1  (chunks 0–1)
+0x00,0x00,0x00,0x00,0x00,0x02,0xe0,0x00   // currentFileSize = 188,416
+```
+
+The trailing `u64` is the watched file's **current total byte size**, not a
+growth counter or an "outstanding items" count as previously guessed —
+confirmed by checking it against the actual on-disk files the user
+provided: operationId 36's `DataUpdate`s all carry `1,531,904`, which is
+`m.db`'s exact real size; operationId 50's all carry `188,416`, which is
+`hm.db`'s exact real size (`ls -la` on the real files matches byte for
+byte). The `(start, end)` pairs are genuine chunk-index ranges — unlike
+every real `RequestChunkRange` *request* seen so far (which always has
+`start == end`), `DataUpdate` ranges do vary, e.g. `(0, 1)`, `(16, 19)`,
+`(21, 22)` seen in one real frame — the same `[start][end]` shape
+`RequestChunkRange` uses, just actually exercised as a range here.
+
+**The content is real and meaningful — but see the live-tested section
+further below before concluding it's a synchronous trigger.**
+Cross-referencing the now-decoded ranges against what gets requested
+afterward, in this same capture: operationId 36 sends `DataUpdate` with
+`pairs=[(0,0),(18,18)]` (chunk 0 = the header, chunk 18 =
+`PerformanceData`'s leaf pages, already independently confirmed via
+`dbstat`) **31 times in a row** over about 6 seconds, then goes quiet —
+and **~4 seconds later**, `.83` issues `RequestChunkRange` for exactly
+chunk 0 and exactly chunk 18, nothing else. Later in the same capture, a
+single `DataUpdate` announces `pairs=[(0,1),(16,19),(21,22)]`, and **~10
+seconds later** `.83` requests chunks 0, 1, 18, and 21 — every one of them
+falls inside an announced range. That's real correlation between what
+`DataUpdate` names and what eventually gets pulled — hard to square with
+"meaningless outstanding-item counter," since the specific chunk indices
+line up with genuine, independently-confirmed table locations, not
+arbitrary numbers. **But** a separately-run live test against real
+hardware (see "Live-tested confirmation" below, using a different capture
+— `fltx-player-player-op24.pcapng`) found the *identical* pattern (a burst
+of ~30 identical `DataUpdate`s, then a multi-second gap, then the matching
+chunk reads) and concluded the opposite: that gap is real evidence against
+treating `DataUpdate` as an immediate go-fetch signal, since a true
+trigger wouldn't need a multi-second unexplained delay. Both observations
+are correct and not actually in conflict once you separate "what the field
+contains" from "whether a client should act on it synchronously" — see the
+reconciliation in that section.
+
+**This also reconciles the two previously-contradictory cases from the
+original big capture** (operationId 146 vs. 148), now decoded with the
+same field layout:
+- **OperationId 146** (a fresh `hm.db` load, not a change to an
+  already-cached copy): `DataUpdate` starts at `pairs=[(0,0)]`,
+  `size=184,320`, then widens to `pairs=[(0,2)]` (i.e. "the whole file as
+  far as I know so far") while `size` genuinely grows to `188,416` — one
+  full page (`4096` bytes) larger, landing exactly on `hm.db`'s real
+  on-disk size. So the earlier "+4096 growth" observation was correct all
+  along; it just needed the right field boundaries to read it as "the
+  file's real size updated during a fresh load," not a generic counter.
+  The three `DataUpdate`s that seemed to precede an unanswered
+  `RequestChunkRange` retry aren't a competing "keepalive filler" case —
+  they're the same "announce what's available, come get it" mechanism,
+  just for a fresh whole-file load rather than a narrow re-read.
+- **OperationId 148** (the small-file push-loop retry): `DataUpdate`
+  stays at `pairs=[(0,0)]`, `size=0` — **unchanged across all ~43
+  retries**, right up to the last instance observed before
+  `TransferComplete`. Read together with the size-tracking finding above,
+  this is a coherent, not contradictory, signal: from the announcing
+  side's perspective the pushed file genuinely doesn't exist yet (size 0)
+  for the entire retry window — plausibly *why* the pusher keeps
+  retrying, since it has no signal the push ever landed. Checked
+  specifically whether `size` ever flips to non-zero right before the
+  final `TransferComplete` (which would answer this doc's top open
+  question, what ends the retry loop) — **it doesn't**, at least not
+  observably in this trace; the last `DataUpdate`, 12 seconds before
+  `TransferComplete`, still reads `size=0`. So `DataUpdate`'s own meaning
+  is now solid, but it doesn't resolve the retry-loop-ending question —
+  that stays open, see below.
 
 **RESOLVED — the source owner never pushes; it's pull-only in that
 direction.** `fw5_0_3-player-player_remote_source-source-plays.pcapng` was
@@ -555,6 +661,79 @@ copy. The one real engineering caution: don't do this while a live
 page cache won't know the file changed underneath it. Safer to write to a
 shadow copy and swap it in, or close/reopen the connection after applying
 updates.
+
+**Live-tested confirmation of the pull-and-compare model, plus a real
+client's actual polling cadence (`fltx_watch-0x7d5_looping.pcapng` /
+`fltx-player-player-op24.pcapng`).** This library's own `filetransfer-watch`
+example was run for 13 seconds against a live, otherwise-untouched SC6000,
+re-issuing `RequestChunkRange(0,0)` on the same `operationId` every ~1
+second (13 requests total). Every single response was **byte-for-byte
+identical** (same SHA-1, `change_counter=185`, `page_count=374`, all 13
+times) — exactly what "poll and compare" should produce when nothing on the
+device actually wrote to the file during the watch window, not a sign of a
+broken watch. Comparing against a separately captured real client session
+on the same hardware (`fltx-player-player-op24.pcapng`, 149 seconds, one
+long-lived `operationId`) shows this library's example is functionally
+correct but far more trigger-happy than a real client: the real client's
+`RequestChunkRange` calls arrive in short bursts — 12 calls in the first
+1.7 seconds (chunks 0–2 and 14–22, i.e. header plus several `PerformanceData`
+pages, matching the earlier chunk-18 finding above), then a 56-second gap,
+then 2 more calls, then a 91-second gap, then 4 more — rather than a steady
+fixed-interval single-chunk loop. It also independently reinforces the
+existing skepticism above about `DataUpdate` being a reliable "go re-fetch
+now" *trigger*: a burst of 33 **byte-for-byte identical** 48-byte
+`DataUpdate` messages arrived on the same `operationId` over about 6
+seconds, and only ~4 seconds after that burst ended did the client
+actually re-issue `RequestChunkRange`. This is the same pattern (~30
+repeats, multi-second gap, then a matching chunk read) independently
+observed and byte-decoded in `fw5_0_3-player-player_remote_source-source-plays.pcapng`
+(see the `DataUpdate` writeup above) — **update: "still-outstanding-count"
+is now retracted**, since the body has since been fully decoded as `[u64
+count][count × (u64 startChunk, u64 endChunk)][u64 currentFileSize]`, and
+the specific chunk ranges named (`(0,0)`, `(18,18)` — real header and
+`PerformanceData` locations, not arbitrary numbers) line up with what
+eventually gets requested. So the field's *content* is real and meaningful,
+not a placeholder counter — but this live-tested timing gap is still the
+right reason to distrust it as an *actionable, synchronous* signal: a
+multi-second unexplained delay between the announcement and the matching
+read is not what a real push-trigger should look like, whatever the body
+contains. Practical reading: treat `DataUpdate` as **diagnostic/observable
+evidence of what a well-behaved client eventually reads**, useful for
+understanding and cross-checking behavior, but not as a signal this
+library's own client-role code should drive re-fetch timing off of — the
+existing poll-and-compare model (re-check `change_counter` on your own
+cadence) remains the right implementation approach regardless. Separately,
+`PageLock`/`PageLockAck` fired 566 times across the same 149 seconds —
+almost continuously (roughly every 10–100ms) and clearly decoupled from
+whether a chunk read was in flight —
+which reads much more like an independent, near-constant liveness/heartbeat
+signal than something that brackets each individual chunk read one-to-one.
+**Practical takeaway for this library's `filetransfer-watch` example:** its
+current fixed-interval, chunk-0-only polling is a correct and reasonable
+simplification of the confirmed model, not a bug — seeing the exact same
+bytes on every poll just means the watched file genuinely hasn't changed
+yet. To actually observe a `change_counter` bump with this example, the
+watched track needs a real edit made through the SC6000 itself (a cue
+point, loop, or beatgrid edit, per the earlier `change_counter`
+151→183→184 finding) during the watch window.
+
+**SUPERSEDED by the `PageLock` finding above.** The "distrust `DataUpdate`
+as a synchronous trigger" conclusion in this section, and the "fixed-
+interval chunk-0-only polling is the right practical takeaway" conclusion
+just above, were both reached without accounting for lock state — tracing
+the exact same `op24` capture's `PageLock` transitions (see the `PageLock`
+writeup above) resolves the "multi-second unexplained gap" as nothing more
+than however long the receiver stayed locked, with the actual fetch
+following its own `PageLock(1)` by single-digit milliseconds, twice. The
+gap was never evidence against `DataUpdate` being meaningful; it was
+evidence that timing has to be read together with lock state.
+`examples/filetransfer-watch.ts` has since been rewritten to implement the
+confirmed flow (download once, announce unlocked, fetch and merge
+announced ranges on each `dataUpdate` while unlocked, with an interactive
+demonstration of locking) rather than blind fixed-interval chunk-0
+polling. This paragraph and the one above are kept for the historical
+record of how the timing evidence looked in isolation, not as current
+guidance.
 
 **And a concrete implementation-relevant finding from the retry
 behavior:** in the observed small-file push (operationId 148), `.83` didn't
@@ -697,6 +876,29 @@ individual per-operation messages in newer firmware. Not yet confirmed
 whether `operationId = 0` is ever reserved/meaningful elsewhere (worth
 checking if it ever appears as a real ID in any other message type — so far
 it hasn't).
+
+**New evidence: `DeviceShutdown` also fires when a client skips a required
+step, not only when the backing resource actually disappears.** Live-tested
+against a real SC6000: `RequestStat` on a still-present file succeeded
+normally (`exists`, correct `fileSize`), but then calling `RequestChunkRange`
+directly on that same `operationId` — without an intervening
+`RequestFileSize` — got back a `DeviceShutdown` for that `operationId`
+instead of a chunk. The file never went anywhere; only the client's call
+order was wrong. This means `DeviceShutdown`'s name and "resource is gone"
+framing (both here and in `mhite`'s independent report below) capture only
+one of its triggers — it reads more generally as **"this operationId is
+being forcibly torn down,"** which the device applies both to a real
+disappearance (eject) and to a client protocol violation (skipping
+`RequestFileSize` before the first `RequestChunkRange` on an operationId).
+Practical takeaway: always call `RequestFileSize` at least once on an
+operationId before its first `RequestChunkRange`, even if `RequestStat`
+already reported a `fileSize` — the two calls are not interchangeable
+gatekeeping-wise, only `RequestFileSize` appears to "arm" chunk reads on
+that operationId. `FileTransferConnection`'s example scripts (download,
+watch) now both do this; still unconfirmed whether the requirement is
+per-operationId-once, or whether it's actually the *first request touching
+this path* that matters regardless of operationId — worth checking with a
+capture that reuses an already-armed operationId against a second path.
 
 Independently corroborated in
 [icedream/go-stagelinq#8](https://github.com/icedream/go-stagelinq/issues/8):
@@ -854,11 +1056,16 @@ A ◀────── FileTransferChunk(chunk K bytes) ─ B
 
 `Ping`/`PingAck` and `DataUpdate` traffic on the same operationId (a
 long-lived "watch handle," not a one-shot read) are observed interleaved
-throughout this whole flow — treat them as a liveness/keepalive nudge to
-check again, not as a reliable "data is ready now" signal (this doc's own
-evidence contradicts a simple "`DataUpdate` means pull now" reading, see
-above). If the operationId is torn down by a `DeviceShutdown` (0x9), drop
-the watch — the resource is gone.
+throughout this whole flow. `DataUpdate`'s body is now fully decoded
+(`[count][chunk ranges][currentFileSize]`, see above) and its named ranges
+do correlate with what eventually gets read — but a multi-second gap
+between the announcement and the matching read, confirmed against live
+hardware, means it's not safe to treat as a synchronous "fetch now"
+trigger. Treat it as a liveness/keepalive nudge and a useful diagnostic,
+not as the thing that should drive your re-fetch timing — poll on your own
+cadence (as in this flow) regardless of what `DataUpdate` is doing. If the
+operationId is torn down by a `DeviceShutdown` (0x9), drop the watch — the
+resource is gone.
 
 **3b. You changed a file you don't own the disk for (push your own writes back):**
 
@@ -1037,11 +1244,22 @@ changes":
   decides *which* pages get pushed and when on the consumer's side, what
   `PushComplete` actually does on the receiving end, and what condition
   actually ends the retry loop.
-- **`DataUpdate` (0x6)'s actual meaning** — the "file grew, 4096-byte steps"
-  theory from the big capture is contradicted by the small-file push loop,
-  where the same body repeated unchanged 43 times with no growth happening.
-  Current best guess is "count of outstanding/unacknowledged items" rather
-  than "new file size," but not confirmed. See full writeup above.
+- ~~**`DataUpdate` (0x6)'s body structure**~~ — **RESOLVED.** `[u64
+  count][count × (u64 startChunk, u64 endChunk)][u64 currentFileSize]`,
+  confirmed against 39/39 real frames in one capture, with the trailing
+  size independently verified against real on-disk file sizes (`m.db`,
+  `hm.db`). See full writeup above.
+- ~~**`PageLock` (0x7d9)'s purpose, and whether `DataUpdate` is an
+  actionable trigger**~~ — **RESOLVED, together.** `value = 1` sent by the
+  receiver means "unlocked, ready for updates"; `0` means "locked."
+  `DataUpdate`'s arrival isn't itself the fetch trigger — the receiver's
+  own `PageLock(1)` is, confirmed twice in `fltx-player-player-op24.pcapng`
+  by single-digit-millisecond correlation between sending `PageLock(1)`
+  and requesting exactly the most recently announced ranges. This also
+  resolves the earlier "multi-second unexplained gap" concern in the
+  "Live-tested confirmation" section — the gap was just however long the
+  receiver stayed locked. See the full `PageLock` writeup above;
+  `examples/filetransfer-watch.ts` implements the confirmed flow.
 - **`TimeCode` (0x0)** — ⚠️ per the user, likely bogus. Name carried over
   from the old library reference with **zero wire evidence** across all
   four captures, and unlike `DeviceShutdown` (which was in the same

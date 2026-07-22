@@ -62,13 +62,13 @@ interface FileTransferConnectionEvents extends EventMap {
   /** A peer pushing its own changes back to us — see the `pushChunkData` case in `FileTransferMessage`. This library never sends these on its own initiative; receiving one just means a peer treats us as a source it doesn't own the disk for. */
   pushChunkData: [{ operationId: number; byteOffset: bigint; data: Buffer }];
   pushComplete: [{ operationId: number }];
-  /** Purpose unconfirmed — see the `pageLock` case in `FileTransferMessage`. */
+  /** RESOLVED: the sender's own lock state, `1` = unlocked (ready for updates), `0` = locked. See the `pageLock` case in `FileTransferMessage` and `examples/filetransfer-watch.ts` for the confirmed lock-gated update flow. */
   pageLock: [{ operationId: number; value: number }];
   pageLockAck: [{ operationId: number; value: number }];
   ping: [{ operationId: number }];
   pingAck: [{ operationId: number }];
-  /** Meaning unresolved — see the `dataUpdate` case in `FileTransferMessage`. */
-  dataUpdate: [{ operationId: number; body: Buffer }];
+  /** Real, decoded content (chunk ranges + current file size) — announces available updates, but only worth *acting* on once you've sent `sendPageLock(operationId, 1)` (unlocked). See the `dataUpdate` case in `FileTransferMessage`. */
+  dataUpdate: [{ operationId: number; ranges: { startChunkIndex: bigint; endChunkIndex: bigint }[]; currentFileSize: bigint }];
   /** The backing resource for `operationId` just disappeared (e.g. a USB drive was ejected). Any pending `requestStat`/`requestFileSize`/`requestList`/`requestChunk` call for the same `operationId` rejects at the same time this fires. */
   deviceShutdown: [{ operationId: number }];
   /** A message this library doesn't recognize at all arrived — see `decodeFileTransferMessage`'s doc comment. */
@@ -135,10 +135,11 @@ interface PendingListing {
  * confirmed response, correlated by `operationId`; anything that can
  * legitimately arrive unsolicited (`ping`, `pageLock`, `dataUpdate`,
  * `pushChunkData`, a peer's own `requestStat`/`requestList`/...) is just an
- * event. This class doesn't decide when to re-read a file, when to push
- * changes back, or what a `dataUpdate` means — see the findings doc for
- * what's confirmed and what's still an open question before building
- * policy on top of this.
+ * event. This class doesn't decide when to re-read a file or when to push
+ * changes back — that stays the caller's call, since it requires knowing
+ * *which* chunks a caller actually cares about (see `sendPageLock`'s doc
+ * comment for the confirmed lock-gated update flow this enables —
+ * `examples/filetransfer-watch.ts` implements it end to end).
  */
 export class FileTransferConnection extends TypedEventEmitter<FileTransferConnectionEvents> {
   private readonly connection: FrameConnection<FileTransferMessage>;
@@ -260,7 +261,20 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
     this.connection.send(encodePushComplete(operationId));
   }
 
-  /** Purpose unconfirmed — see `encodePageLock`'s doc comment. Exposed for manual experimentation against real hardware, not sent automatically by anything above. */
+  /**
+   * Announces this side's own lock state for `operationId` — RESOLVED (see
+   * `encodePageLock`'s doc comment): `value = 1` means "unlocked, ready
+   * for updates", `0` means "locked" (e.g. a local reader has the file
+   * open). This is the actual trigger for fetching a `DataUpdate`-announced
+   * range — not `DataUpdate`'s arrival on its own. See
+   * `examples/filetransfer-watch.ts` for the confirmed flow: download the
+   * whole file once, call `sendPageLock(operationId, 1)`, then on each
+   * `dataUpdate` event, fetch its `ranges` via `requestChunk` and write
+   * them into the local copy at the reported `byteOffset`. Not sent
+   * automatically by anything in this class — a caller has to decide when
+   * it's actually safe to call this (see the example for one way to
+   * demonstrate the "locked" side too).
+   */
   sendPageLock(operationId: number, value: number): void {
     this.connection.send(encodePageLock(operationId, value));
   }
@@ -344,11 +358,25 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
       return;
     }
 
-    const pending = this.pending.get(message.operationId);
-    if (pending) {
-      this.pending.delete(message.operationId);
-      pending.resolve(message);
-      return;
+    // Only these three kinds are ever awaited via `awaitOperation` (see its
+    // call sites) — restricting the `pending` lookup to just them means an
+    // unrelated message sharing the same operationId (e.g. `pageLockAck`
+    // arriving while a `requestChunk` is in flight, which real hardware
+    // does: `sendPageLock` and `requestChunk` both legitimately run
+    // concurrently on one long-lived watch operationId — see
+    // `sendPageLock`'s doc comment) can never steal the slot a genuinely
+    // different in-flight request is waiting on. Found live: without this
+    // guard, a `PageLockAck` arriving before the real `fileTransferChunk`
+    // response caused `requestChunk`'s promise to resolve with the wrong
+    // message and throw, silently dropping the real chunk response that
+    // arrived moments later (nothing was left pending to claim it).
+    if (message.kind === 'fileStat' || message.kind === 'fileSize' || message.kind === 'fileTransferChunk') {
+      const pending = this.pending.get(message.operationId);
+      if (pending) {
+        this.pending.delete(message.operationId);
+        pending.resolve(message);
+        return;
+      }
     }
 
     this.emitPlainEvent(message);
@@ -467,7 +495,7 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
         this.emit('pingAck', { operationId: message.operationId });
         return;
       case 'dataUpdate':
-        this.emit('dataUpdate', { operationId: message.operationId, body: message.body });
+        this.emit('dataUpdate', { operationId: message.operationId, ranges: message.ranges, currentFileSize: message.currentFileSize });
         return;
       case 'unknown':
         this.emit('unknown', { operationId: message.operationId, type: message.type, body: message.body });

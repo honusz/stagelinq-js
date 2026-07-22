@@ -43,7 +43,7 @@
 import { writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { Peer } from '../src/peer.js';
-import { buildSourcePath, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
+import { buildSourcePath, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
 import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
@@ -63,8 +63,9 @@ const sourceSelector = scriptArgs()[1];
 
 /** Logs traffic this script isn't actively driving, but that's useful to see live while testing — same "watch and report" stance as syncing.ts's `unknown` handling. */
 function watchMiscTraffic(connection: FileTransferConnection, label: string): void {
-  connection.on('dataUpdate', ({ operationId, body }) => {
-    console.log(`  .. [${label}] DataUpdate on operationId ${operationId} (${body.length} bytes) — meaning still unresolved, see docs/FILETRANSFER_FINDINGS.md`);
+  connection.on('dataUpdate', ({ operationId, ranges, currentFileSize }) => {
+    const rangeText = ranges.map((r) => `[${r.startChunkIndex},${r.endChunkIndex}]`).join(', ') || '(none)';
+    console.log(`  .. [${label}] DataUpdate on operationId ${operationId} — ranges=${rangeText}, currentFileSize=${currentFileSize} (observational only, see docs/FILETRANSFER_FINDINGS.md)`);
   });
   connection.on('pageLock', ({ operationId, value }) => {
     console.log(`  .. [${label}] PageLock on operationId ${operationId}, value=${value}`);
@@ -105,35 +106,13 @@ async function downloadFile(connection: FileTransferConnection, path: string, la
     console.log(`  !! FileStat and FileSize disagree (${stat.fileSize} vs ${fileSize}) — worth reporting, this wasn't seen in any capture so far.`);
   }
 
-  const totalSize = BigInt(fileSize);
-  const chunks: Buffer[] = [];
-  let received = 0n;
-  let chunkIndex = 0n;
-  let chunkSize: bigint | undefined;
-
-  while (received < totalSize) {
-    const { byteOffset, data } = await connection.requestChunk(operationId, chunkIndex);
-    if (chunkSize === undefined && data.length > 0) chunkSize = BigInt(data.length);
-    const expectedOffset = chunkSize !== undefined ? chunkIndex * chunkSize : byteOffset;
-    if (byteOffset !== expectedOffset) {
-      console.log(`\n  !! offset mismatch — expected chunkIndex(${chunkIndex}) * chunkSize(${chunkSize}) = ${expectedOffset}, got ${byteOffset}`);
-    }
-    chunks.push(data);
-    received += BigInt(data.length);
-    process.stdout.write(`\r  downloading... ${received}/${totalSize} bytes (chunk ${chunkIndex}, chunkSize=${chunkSize ?? '?'})   `);
-    if (data.length === 0) {
-      console.log('\n  !! got a zero-length chunk before reaching the expected total size — stopping to avoid looping forever.');
-      break;
-    }
-    chunkIndex += 1n;
-  }
-  console.log(`\n  done — ${chunks.length} chunk(s), ${received} bytes total.`);
+  const { data } = await downloadAllChunks(connection, operationId, BigInt(fileSize));
 
   connection.sendTransferComplete(operationId);
   console.log(`  sent TransferComplete for operationId ${operationId}.`);
 
   const outputPath = `downloads/${basename(path)}`;
-  await writeFile(outputPath, Buffer.concat(chunks));
+  await writeFile(outputPath, data);
   console.log(`  saved to ${outputPath}`);
 }
 

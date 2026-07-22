@@ -77,3 +77,52 @@ export function buildSourcePath(sourceName: string, subPath: string): string {
   const normalizedSubPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
   return `/${sourceName}${normalizedSubPath}`;
 }
+
+export interface DownloadAllChunksResult {
+  /** Every chunk's bytes, concatenated in order — the whole file. */
+  data: Buffer;
+  /**
+   * The chunk size actually used by the peer, derived from the first
+   * non-empty response — see `FileTransferConnection.requestChunk`'s doc
+   * comment for why this isn't a protocol constant a caller can assume
+   * ahead of time (varies by firmware). `undefined` only if the file was
+   * zero bytes (no chunk ever carried data to derive it from).
+   */
+  chunkSize: bigint | undefined;
+}
+
+/**
+ * Downloads a whole file's contents by calling `requestChunk` with an
+ * increasing chunk index until `totalSize` bytes are collected — see
+ * `FileTransferConnection.requestChunk`'s doc comment for why this
+ * (increasing index, accumulate, stop at the known total) is the right way
+ * to walk a whole file start to finish. Shared between
+ * `filetransfer-download.ts` (the whole point of that script) and
+ * `filetransfer-watch.ts` (which needs an initial full mirror before it can
+ * start applying incremental `DataUpdate`-announced ranges on top of it).
+ */
+export async function downloadAllChunks(connection: FileTransferConnection, operationId: number, totalSize: bigint): Promise<DownloadAllChunksResult> {
+  const chunks: Buffer[] = [];
+  let received = 0n;
+  let chunkIndex = 0n;
+  let chunkSize: bigint | undefined;
+
+  while (received < totalSize) {
+    const { byteOffset, data } = await connection.requestChunk(operationId, chunkIndex);
+    if (chunkSize === undefined && data.length > 0) chunkSize = BigInt(data.length);
+    const expectedOffset = chunkSize !== undefined ? chunkIndex * chunkSize : byteOffset;
+    if (byteOffset !== expectedOffset) {
+      console.log(`\n  !! offset mismatch — expected chunkIndex(${chunkIndex}) * chunkSize(${chunkSize}) = ${expectedOffset}, got ${byteOffset}`);
+    }
+    chunks.push(data);
+    received += BigInt(data.length);
+    process.stdout.write(`\r  downloading... ${received}/${totalSize} bytes (chunk ${chunkIndex}, chunkSize=${chunkSize ?? '?'})   `);
+    if (data.length === 0) {
+      console.log('\n  !! got a zero-length chunk before reaching the expected total size — stopping to avoid looping forever.');
+      break;
+    }
+    chunkIndex += 1n;
+  }
+  console.log(`\n  done — ${chunks.length} chunk(s), ${received} bytes total.`);
+  return { data: Buffer.concat(chunks), chunkSize };
+}

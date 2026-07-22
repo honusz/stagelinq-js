@@ -255,10 +255,79 @@ describe('decodeFileTransferMessage: shapes this library only ever receives, nev
     expect(message).toEqual({ kind: 'deviceShutdown', operationId: 36 });
   });
 
-  it('decodes DataUpdate, exposing its body raw (meaning unresolved — see the findings doc)', () => {
-    const body = Buffer.alloc(32, 0xab);
-    const message = decodeFileTransferMessage(new ByteReader(frame(146, 0x6, body)));
-    expect(message).toEqual({ kind: 'dataUpdate', operationId: 146, body });
+  /**
+   * Builds a `DataUpdate` body: `[u64 count][count x (u64 startChunkIndex,
+   * u64 endChunkIndex)][u64 currentFileSize]` — see the `dataUpdate` case
+   * in `FileTransferMessage` for the evidence behind this shape.
+   */
+  function dataUpdateBody(ranges: [bigint, bigint][], currentFileSize: bigint): Buffer {
+    const writer = new ByteWriter().writeUInt64(BigInt(ranges.length));
+    for (const [start, end] of ranges) writer.writeUInt64(start).writeUInt64(end);
+    return writer.writeUInt64(currentFileSize).toBuffer();
+  }
+
+  it('decodes DataUpdate with a single range — real values from fw5_0_3-player-player_remote_source-source-plays.pcapng (operationId 50, hm.db), see the findings doc', () => {
+    const body = dataUpdateBody([[0n, 1n]], 188_416n);
+    const message = decodeFileTransferMessage(new ByteReader(frame(50, 0x6, body)));
+    expect(message).toEqual({
+      kind: 'dataUpdate',
+      operationId: 50,
+      ranges: [{ startChunkIndex: 0n, endChunkIndex: 1n }],
+      currentFileSize: 188_416n,
+    });
+  });
+
+  it('decodes DataUpdate with two ranges — real values from the same capture (operationId 36, m.db header + PerformanceData leaf pages)', () => {
+    const body = dataUpdateBody(
+      [
+        [0n, 0n],
+        [18n, 18n],
+      ],
+      1_531_904n,
+    );
+    const message = decodeFileTransferMessage(new ByteReader(frame(36, 0x6, body)));
+    expect(message).toEqual({
+      kind: 'dataUpdate',
+      operationId: 36,
+      ranges: [
+        { startChunkIndex: 0n, endChunkIndex: 0n },
+        { startChunkIndex: 18n, endChunkIndex: 18n },
+      ],
+      currentFileSize: 1_531_904n,
+    });
+  });
+
+  it('decodes DataUpdate with three ranges — real values from the same capture (a single announcement naming (0,1),(16,19),(21,22), all of which were requested ~10s later)', () => {
+    const body = dataUpdateBody(
+      [
+        [0n, 1n],
+        [16n, 19n],
+        [21n, 22n],
+      ],
+      1_531_904n,
+    );
+    const message = decodeFileTransferMessage(new ByteReader(frame(36, 0x6, body)));
+    expect(message).toEqual({
+      kind: 'dataUpdate',
+      operationId: 36,
+      ranges: [
+        { startChunkIndex: 0n, endChunkIndex: 1n },
+        { startChunkIndex: 16n, endChunkIndex: 19n },
+        { startChunkIndex: 21n, endChunkIndex: 22n },
+      ],
+      currentFileSize: 1_531_904n,
+    });
+  });
+
+  it('decodes DataUpdate with zero ranges (operationId 148\'s stalled push-loop retry — count=1 range (0,0), size=0, per the findings doc)', () => {
+    const body = dataUpdateBody([[0n, 0n]], 0n);
+    const message = decodeFileTransferMessage(new ByteReader(frame(148, 0x6, body)));
+    expect(message).toEqual({
+      kind: 'dataUpdate',
+      operationId: 148,
+      ranges: [{ startChunkIndex: 0n, endChunkIndex: 0n }],
+      currentFileSize: 0n,
+    });
   });
 
   it('decodes an unrecognized type as the generic unknown fallback (e.g. TimeCode = 0x0, which has zero wire evidence in any capture — see the findings doc)', () => {
