@@ -18,6 +18,33 @@ function waitForEvent<T>(
   return new Promise((resolve) => emitter.once(event, resolve));
 }
 
+/**
+ * Resolves once `connection` knows every service named in `names` (or, with
+ * no names, at least one service). Checks the current state first, then on
+ * each `service` event — so it's immune to two races a bare
+ * `waitForEvent(connection, 'service')` isn't:
+ *   1. A `service` event that fired in the gap between connecting and
+ *      attaching the listener — `.once` never catches an already-fired
+ *      event, so that wait hangs until the test times out.
+ *   2. Resolving on the *first* service when the assertion needs a specific
+ *      one (or the full set): services can arrive across separate TCP reads,
+ *      so the first event is no guarantee the awaited service is present yet.
+ * Callers pass the exact service name(s) they go on to assert on.
+ */
+function waitForServices(connection: DirectoryConnection, ...names: string[]): Promise<void> {
+  const satisfied = (): boolean =>
+    names.length > 0 ? names.every((name) => connection.services.has(name)) : connection.services.size > 0;
+  return new Promise((resolve) => {
+    if (satisfied()) {
+      resolve();
+      return;
+    }
+    connection.on('service', () => {
+      if (satisfied()) resolve();
+    });
+  });
+}
+
 function registryWith(deviceId: DeviceId, ...services: { serviceName: string; port: number }[]): ServiceRegistry {
   const registry = new ServiceRegistry();
   for (const service of services) registry.register(deviceId, service);
@@ -107,7 +134,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     connections.push(client);
     connections.push(await acceptedPromise);
 
-    await waitForEvent<void>(client, 'service');
+    await waitForServices(client, 'StateMap');
 
     let closed = false;
     client.on('close', () => {
@@ -180,7 +207,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     // manually, and the server's side learns the client's services the
     // same way the client learns the server's — no special-casing either
     // direction.
-    await Promise.all([waitForEvent<void>(client, 'service'), waitForEvent<void>(accepted, 'service')]);
+    await Promise.all([waitForServices(client, 'FileTransfer'), waitForServices(accepted, 'BeatInfo')]);
 
     expect(client.services.get('FileTransfer')?.port).toBe(999);
     expect(accepted.services.get('BeatInfo')?.port).toBe(111);
@@ -196,7 +223,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const clientB = await DirectoryConnection.connect('127.0.0.1', port, DeviceId.random());
     connections.push(clientA, clientB);
 
-    await Promise.all([waitForEvent<void>(clientA, 'service'), waitForEvent<void>(clientB, 'service')]);
+    await Promise.all([waitForServices(clientA, 'StateMap'), waitForServices(clientB, 'StateMap')]);
 
     expect(clientA.services.get('StateMap')?.port).toBe(1);
     expect(clientB.services.get('StateMap')?.port).toBe(1);
@@ -233,7 +260,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
     connections.push(client);
 
-    await waitForEvent<void>(client, 'service');
+    await waitForServices(client, 'StateMap', 'Directory');
 
     // Same information the client's own `.services` map holds, but
     // reachable from the shared registry without needing a reference to
@@ -342,7 +369,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
 
     // First session: client learns the server's original two services.
     const firstClient = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
-    await waitForEvent<void>(firstClient, 'service');
+    await waitForServices(firstClient, 'Directory', 'FileTransfer', 'StateMap');
     await new Promise((resolve) => setTimeout(resolve, 50)); // let any remaining announcements land
     firstClient.close();
 
@@ -360,7 +387,7 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     // Second, independent session to the same server/device id.
     const secondClient = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId, clientRegistry);
     connections.push(secondClient);
-    await waitForEvent<void>(secondClient, 'service');
+    await waitForServices(secondClient, 'BeatInfo', 'Directory', 'StateMap');
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     // The stale FileTransfer entry from the first session must be gone,
