@@ -170,6 +170,18 @@ describe('decodeFileTransferMessage: round-trips for messages this library sends
     expect(decodeFileTransferMessage(reader)).toEqual({ kind: 'unknown0x8', operationId: 0, value: '2' });
   });
 
+  it('decodes a real captured Unknown0x8 from an OfflineAnalyzer with no source attached, without crashing (Node_SL-fltx-no_source_reply.pcapng)', () => {
+    // Body is 4 raw bytes (0xFFFFFFFF), not the usual `[u32 length][UTF-16BE
+    // text]` shape — see decodeUnknown0x8Value's doc comment. Naively
+    // calling readNetworkString here reads those 4 bytes as a byte-length
+    // prefix (4294967295) and throws — which, live, tore down the whole
+    // connection (FrameConnection destroys the socket on any decode
+    // error) and stranded a pending requestList forever.
+    const hex = '00000010666c74780000000000000008ffffffff';
+    const message = decodeFileTransferMessage(new ByteReader(Buffer.from(hex, 'hex')));
+    expect(message).toEqual({ kind: 'unknown0x8', operationId: 0, value: '<raw 4 byte(s): ffffffff>' });
+  });
+
   it('round-trips PushChunkData', () => {
     const data = Buffer.from('some pushed bytes');
     const reader = new ByteReader(encodePushChunkData(50, 4096n, data));

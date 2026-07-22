@@ -212,6 +212,54 @@ describe('FileTransferConnection / FileTransferServer (real TCP over loopback)',
     expect(result).toEqual({ byteOffset: 0n, data });
   });
 
+  it('does not crash or hang when a peer answers Unknown0x8 with a malformed body (real OfflineAnalyzer-with-no-source behavior — see decodeUnknown0x8Value)', async () => {
+    // Live bug: an OfflineAnalyzer with no source attached answers the
+    // connect-time Unknown0x8 exchange with 4 raw bytes (0xFFFFFFFF)
+    // instead of a real network string. Decoding that naively threw,
+    // which tore the whole socket down (see FrameConnection's class doc)
+    // and stranded the requestList below forever — this confirms the fix
+    // holds end to end, not just at the codec layer.
+    const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    rawServers.push(rawServer);
+    const port = await rawServer.listen(0);
+    const acceptedPromise = waitForEvent<FrameConnection<FileTransferMessage>>(rawServer, 'connection');
+
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    const acceptedRaw = await acceptedPromise;
+    rawConnections.push(acceptedRaw);
+
+    acceptedRaw.on('frame', (message) => {
+      if (message.kind === 'unknown0x8') {
+        acceptedRaw.send(rawFrame(message.operationId, 0x8, Buffer.from('ffffffff', 'hex')));
+      }
+      if (message.kind === 'requestList') {
+        acceptedRaw.send(rawFrame(message.operationId, 0x3, listingBody([], true, true, true)));
+        acceptedRaw.send(rawFrame(message.operationId, 0x2, endOfListingBody(true)));
+      }
+    });
+
+    const result = await client.requestList(1, '');
+    expect(result).toEqual({ success: true, entries: [] });
+  });
+
+  it('rejects pending operations when the connection is destroyed unexpectedly, instead of hanging forever', async () => {
+    const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
+    rawServers.push(rawServer);
+    const port = await rawServer.listen(0);
+    const acceptedPromise = waitForEvent<FrameConnection<FileTransferMessage>>(rawServer, 'connection');
+
+    const client = await FileTransferConnection.connect('127.0.0.1', port, DeviceId.random());
+    wrappedConnections.push(client);
+    const acceptedRaw = await acceptedPromise;
+    rawConnections.push(acceptedRaw);
+
+    const pending = client.requestStat(5, '/never-answered');
+    acceptedRaw.destroy(); // peer disappears mid-request; no response is ever coming
+
+    await expect(pending).rejects.toThrow();
+  });
+
   it('requestList aggregates multiple Listing messages and resolves once EndOfListing arrives', async () => {
     const rawServer = new FrameServer<FileTransferMessage>(decodeFileTransferMessage);
     rawServers.push(rawServer);

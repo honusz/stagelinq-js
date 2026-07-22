@@ -160,8 +160,14 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
     this.knownRemoteDeviceId = remoteDeviceId;
 
     this.connection.on('frame', (message) => this.handleFrame(message));
-    this.connection.on('close', () => this.emit('close'));
-    this.connection.on('error', (error) => this.emit('error', error));
+    this.connection.on('close', () => {
+      this.failAllPending(new Error('FileTransfer: connection closed while an operation was still pending'));
+      this.emit('close');
+    });
+    this.connection.on('error', (error) => {
+      this.failAllPending(error);
+      this.emit('error', error);
+    });
   }
 
   get remoteAddress(): string | undefined {
@@ -331,6 +337,25 @@ export class FileTransferConnection extends TypedEventEmitter<FileTransferConnec
     this.pending.delete(operationId);
     this.pendingListings.get(operationId)?.reject(error);
     this.pendingListings.delete(operationId);
+  }
+
+  /**
+   * Rejects every still-outstanding `requestStat`/`requestFileSize`/
+   * `requestList`/`requestChunk` call on this connection, for whatever
+   * operationId each happens to be on. Without this, a connection that
+   * closes or errors while something is awaited (a real disconnect, or a
+   * decode failure elsewhere that tears the socket down — see
+   * `FrameConnection`'s class doc) leaves that caller's promise pending
+   * forever: nothing else was ever going to settle it, since no more
+   * frames will ever arrive. Found live via a real OfflineAnalyzer with no
+   * source attached (see `decodeUnknown0x8Value`'s doc comment) — before
+   * this, that scenario didn't just fail to resolve, it hung indefinitely.
+   */
+  private failAllPending(error: Error): void {
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+    for (const pendingListing of this.pendingListings.values()) pendingListing.reject(error);
+    this.pendingListings.clear();
   }
 
   private handleFrame(message: FileTransferMessage): void {

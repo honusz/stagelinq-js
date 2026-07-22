@@ -76,7 +76,15 @@ export enum FileTransferMessageType {
  */
 export type FileTransferMessage =
   | { kind: 'connect'; deviceId: DeviceId; port: number }
-  /** Shape confirmed (a network string, "2" from the dialer / "1" in reply) across every capture seen; purpose still unconfirmed — see the findings doc. */
+  /**
+   * Usually a network string ("2" from the dialer / "1" in reply) — but a
+   * peer with nothing to report (an OfflineAnalyzer with no source
+   * attached, confirmed live) has been seen sending a raw 4-byte sentinel
+   * (`0xFFFFFFFF`) here instead of a well-formed one. `value` is that raw
+   * sentinel rendered as hex in that case — see
+   * {@link decodeUnknown0x8Value}'s doc comment for why this can't just be
+   * decoded as a network string unconditionally.
+   */
   | { kind: 'unknown0x8'; operationId: number; value: string }
   | { kind: 'requestStat'; operationId: number; path: string }
   /**
@@ -359,6 +367,38 @@ function decodeChunkBody(body: ByteReader): { byteOffset: bigint; data: Buffer }
 }
 
 /**
+ * Decodes `Unknown0x8`'s body — usually a network string, but not always.
+ *
+ * Found live: a real OfflineAnalyzer instance with no source (e.g. no USB
+ * drive) attached replies to the connect handshake with a `Unknown0x8`
+ * whose body is 4 raw bytes, `0xFFFFFFFF` — not `[u32 length][UTF-16BE
+ * text]` like every other capture seen. Calling `readNetworkString`
+ * unconditionally there reads those 4 bytes *as* the length prefix (i.e.
+ * "a string 4294967295 bytes long"), which throws trying to read gigabytes
+ * of data that was never there. That thrown error propagates out of
+ * `FrameStream.push` (see `FrameConnection`'s class doc), which destroys
+ * the whole socket — silently stranding every pending `requestList`/
+ * `requestStat`/... call on this connection with no response ever coming
+ * (the exact "browsing a source-less peer just hangs" bug this fixes).
+ *
+ * The fix: peek the declared length first, and only actually consume it as
+ * a network string if enough bytes remain to back it up. A body that
+ * doesn't look like a real one is reported as its raw hex instead of
+ * guessed at — this event's purpose is unconfirmed either way (see the
+ * `unknown0x8` case in {@link FileTransferMessage}), so there's nothing
+ * more meaningful to do with bytes that don't decode as text.
+ */
+function decodeUnknown0x8Value(body: ByteReader): string {
+  if (body.remaining >= 4) {
+    const declaredLength = body.peekBytes(4).readUInt32BE(0);
+    if (4 + declaredLength <= body.remaining) {
+      return body.readNetworkString();
+    }
+  }
+  return `<raw ${body.remaining} byte(s): ${body.readBytes(body.remaining).toString('hex')}>`;
+}
+
+/**
  * Decodes a `DataUpdate` body: `[u64 count][count x (u64 startChunkIndex,
  * u64 endChunkIndex)][u64 currentFileSize]` — see the `dataUpdate` case in
  * {@link FileTransferMessage} for the evidence behind this shape.
@@ -428,7 +468,7 @@ export function decodeFileTransferMessage(reader: ByteReader): FileTransferMessa
       return { kind: 'pageLockAck', operationId, value };
     }
     case FileTransferMessageType.Unknown0x8:
-      return { kind: 'unknown0x8', operationId, value: body.readNetworkString() };
+      return { kind: 'unknown0x8', operationId, value: decodeUnknown0x8Value(body) };
     case FileTransferMessageType.DeviceShutdown:
       return { kind: 'deviceShutdown', operationId };
     case FileTransferMessageType.PingAck:
