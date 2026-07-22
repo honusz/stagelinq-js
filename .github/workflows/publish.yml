@@ -1,0 +1,51 @@
+name: Publish
+
+# Fires when a GitHub Release is published (not on draft save — only the
+# actual "Publish release" click). Re-runs the full check suite against
+# that exact commit (belt-and-suspenders alongside CI, and the same
+# checks prepublishOnly would run locally), then publishes to npm.
+#
+# workflow_dispatch is included so a failed run can be retried by hand
+# from the Actions tab without needing to re-publish the GitHub Release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for npm provenance
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Enable corepack (pnpm)
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Test
+        run: pnpm run test
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Publish to npm
+        run: pnpm publish --no-git-checks --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
