@@ -4,6 +4,11 @@ import tseslint from 'typescript-eslint';
 import boundaries from 'eslint-plugin-boundaries';
 
 export default tseslint.config(
+  // ESLint's flat config only auto-ignores node_modules and does not read
+  // .gitignore, so build/coverage output has to be excluded explicitly —
+  // otherwise `eslint .` lints the compiled JS in dist/ (no TS globals, so
+  // Buffer/process/etc. all trip no-undef) whenever a build is present.
+  { ignores: ['dist/', 'coverage/'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
