@@ -13,7 +13,7 @@ export interface RegisteredService {
  * DeviceId when it starts listening (so Directory can tell peers what we
  * offer — see `DirectoryServer.listen`), and `DirectoryConnection` mirrors
  * in whatever a peer announces about itself under *their* DeviceId. That
- * makes this the one place anything in the app — a future StateMap client
+ * makes this the one place anything in the app — a StateMap client
  * wanting peer X's FileTransfer port, say — can look a service up without
  * needing a reference to whichever connection first learned it.
  *

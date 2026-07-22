@@ -1,5 +1,5 @@
 // Core primitives: wire codec, discovery, connection/role negotiation.
-// Filled in incrementally — see project task list.
+// No application state, no filesystem access — that's left to services and the app.
 
 export * from './codec.js';
 export * from './device-id.js';
