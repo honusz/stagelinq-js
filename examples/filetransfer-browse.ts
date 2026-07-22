@@ -15,6 +15,12 @@
  * `FileTransferConnection`'s class doc for why `operationId` reuse is a
  * caller decision, not something this library does for you.
  *
+ * Selecting a directory descends into it (another `RequestList`); selecting
+ * a *file* instead sends `RequestStat`/`RequestFileSize` for it and prints
+ * the result, then stays at the same listing — a file has no children to
+ * list, so treating it like one would just get an empty/failed `Listing`
+ * back.
+ *
  * Only the first FileTransfer peer found gets an interactive session
  * (a terminal can only usefully drive one prompt at a time); any others
  * found later are just logged.
@@ -63,13 +69,37 @@ async function browse(connection: FileTransferConnection, label: string): Promis
         continue;
       }
       const index = Number(answer);
-      if (!Number.isInteger(index) || index < 0 || index >= entries.length) {
+      const entry = Number.isInteger(index) ? entries[index] : undefined;
+      if (!entry) {
         console.log('  invalid selection');
         continue;
       }
-      stack.push(path);
-      const name = entries[index]?.name;
-      path = path ? `${path}/${name}` : `/${name}`;
+      const selectedPath = path ? `${path}/${entry.name}` : `/${entry.name}`;
+
+      if (entry.isDirectory) {
+        stack.push(path);
+        path = selectedPath;
+        continue;
+      }
+
+      // A file, not a directory — RequestList has nothing to list here;
+      // show its stat info instead and stay at the same listing.
+      const statOperationId = connection.allocateOperationId();
+      console.log(`\n[${label}] operationId=${statOperationId} — requestStat: ${selectedPath}`);
+      const stat = await connection.requestStat(statOperationId, selectedPath);
+      if (!stat.exists) {
+        console.log('  FileStat says this path does not exist.');
+        continue;
+      }
+      console.log(
+        `  exists — fileSize=${stat.fileSize}, permissions=0x${stat.permissions.toString(16)} ` +
+          `(3 unconfirmed 13-byte blocks not shown — see docs/FILETRANSFER_FINDINGS.md's FileStat writeup)`,
+      );
+      const { fileSize } = await connection.requestFileSize(statOperationId, selectedPath);
+      console.log(`  FileSize confirms: ${fileSize} bytes`);
+      if (fileSize !== Number(stat.fileSize)) {
+        console.log(`  !! FileStat and FileSize disagree (${stat.fileSize} vs ${fileSize}) — worth reporting, this wasn't seen in any capture so far.`);
+      }
     }
   } finally {
     rl.close();
@@ -87,6 +117,9 @@ async function main(): Promise<void> {
     connection.on('connect', (deviceId) => console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`));
     connection.on('requestList', ({ operationId, path }) =>
       console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
+    );
+    connection.on('requestStat', ({ operationId, path }) =>
+      console.log(`  <- [${label}] RequestStat(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
     );
   });
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));
