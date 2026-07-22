@@ -23,33 +23,35 @@
  */
 import { Peer } from '../src/peer.js';
 import { SyncingConnection, SyncingServer } from '../src/services/syncing/index.js';
-import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
  * Logs everything that happens on a Syncing connection — the same
  * treatment regardless of whether it was dialed or accepted. `unknown`
  * gets a distinct `!!` marker and its full raw bytes: that's the one this
- * script exists to catch.
+ * script exists to catch. Every log line calls `describeConnection` fresh
+ * rather than closing over a label computed once — see its doc comment
+ * for why that matters for an accepted connection specifically.
  */
-function watchSyncing(connection: SyncingConnection, label: string): void {
+function watchSyncing(peer: Peer, connection: SyncingConnection): void {
   connection.on('update', ({ burstStart, clock, beat, bpm }) => {
     const marker = burstStart ? ' [burst start — new master]' : '';
-    console.log(`  <- [${label}] update${marker} clock=${clock} beat=${beat.toFixed(3)} bpm=${bpm.toFixed(2)}`);
+    console.log(`  <- [${describeConnection(peer, connection)}] update${marker} clock=${clock} beat=${beat.toFixed(3)} bpm=${bpm.toFixed(2)}`);
   });
   connection.on('handoffAck', () => {
-    console.log(`  <- [${label}] handoffAck`);
+    console.log(`  <- [${describeConnection(peer, connection)}] handoffAck`);
   });
   connection.on('unknown', ({ type, body }) => {
     console.log(
-      `  !! [${label}] UNKNOWN message — type=${type} body=${body.toString('hex')} (${body.length} bytes). ` +
+      `  !! [${describeConnection(peer, connection)}] UNKNOWN message — type=${type} body=${body.toString('hex')} (${body.length} bytes). ` +
         'Not a decode failure, just a shape this library doesn\'t understand yet — see docs/PROTOCOL.md ("Syncing").',
     );
   });
   connection.on('error', (error) => {
-    console.error(`  Syncing connection error (${label}):`, error.message);
+    console.error(`  Syncing connection error (${describeConnection(peer, connection)}):`, error.message);
   });
   connection.on('close', () => {
-    console.log(`  Syncing connection to ${label} closed`);
+    console.log(`  Syncing connection to ${describeConnection(peer, connection)} closed`);
   });
 }
 
@@ -59,12 +61,11 @@ async function main(): Promise<void> {
 
   const syncingServer = new SyncingServer(peer.config.deviceId, peer.registry);
   syncingServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted Syncing connection from ${label}`);
-    connection.on('connect', (deviceId) => {
-      console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+    console.log(`\nAccepted Syncing connection from ${connection.remoteAddress ?? 'unknown'}`);
+    connection.on('connect', () => {
+      console.log(`  Peer identified itself as ${describeConnection(peer, connection)}`);
     });
-    watchSyncing(connection, label);
+    watchSyncing(peer, connection);
   });
   syncingServer.on('error', (error) => console.error('SyncingServer error:', error));
   peer.addServer(syncingServer);
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
 
   onServiceAvailableOnce(peer, 'Syncing', ({ peer: discovered, port }) => {
     SyncingConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then((connection) => watchSyncing(connection, discovered.deviceName))
+      .then((connection) => watchSyncing(peer, connection))
       .catch((error: unknown) => {
         console.error(`  Syncing connection to ${discovered.deviceName} failed:`, error);
       });

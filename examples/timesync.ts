@@ -25,7 +25,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { TimeSyncConnection, TimeSyncServer } from '../src/services/timesync/index.js';
-import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /** Matches the ~125ms ping interval observed in real TimeCode captures — see docs/PROTOCOL.md ("TimeSync ping/pong"). */
 const PING_INTERVAL_MS = 125;
@@ -38,26 +38,29 @@ function currentEpochNanos(): bigint {
 /**
  * Pings `connection` on an interval and answers any ping it receives with
  * a real pong — the same treatment regardless of whether the connection
- * was dialed or accepted, same as every other example here.
+ * was dialed or accepted, same as every other example here. Every log
+ * line calls `describeConnection` fresh rather than closing over a label
+ * computed once — see its doc comment for why that matters for an
+ * accepted connection specifically.
  */
-function watchTimeSync(connection: TimeSyncConnection, label: string): void {
+function watchTimeSync(peer: Peer, connection: TimeSyncConnection): void {
   const interval = setInterval(() => {
     connection.sendPing(process.hrtime.bigint());
   }, PING_INTERVAL_MS);
 
   connection.on('ping', ({ clock }) => {
-    console.log(`  <- [${label}] ping (clock ${clock})`);
+    console.log(`  <- [${describeConnection(peer, connection)}] ping (clock ${clock})`);
     connection.sendPong(clock, currentEpochNanos());
   });
   connection.on('pong', ({ echoedClock, epoch }) => {
     const epochDate = new Date(Number(epoch / 1_000_000n));
-    console.log(`  <- [${label}] pong (echoed ${echoedClock}, epoch ${epochDate.toISOString()})`);
+    console.log(`  <- [${describeConnection(peer, connection)}] pong (echoed ${echoedClock}, epoch ${epochDate.toISOString()})`);
   });
   connection.on('error', (error) => {
-    console.error(`  TimeSync connection error (${label}):`, error.message);
+    console.error(`  TimeSync connection error (${describeConnection(peer, connection)}):`, error.message);
   });
   connection.on('close', () => {
-    console.log(`  TimeSync connection to ${label} closed`);
+    console.log(`  TimeSync connection to ${describeConnection(peer, connection)} closed`);
     clearInterval(interval);
   });
 }
@@ -68,15 +71,14 @@ async function main(): Promise<void> {
 
   const timeSyncServer = new TimeSyncServer(peer.config.deviceId, peer.registry);
   timeSyncServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted TimeSync connection from ${label}`);
-    connection.on('connect', (deviceId) => {
-      console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+    console.log(`\nAccepted TimeSync connection from ${connection.remoteAddress ?? 'unknown'}`);
+    connection.on('connect', () => {
+      console.log(`  Peer identified itself as ${describeConnection(peer, connection)}`);
     });
     // Same watching (and pinging) behavior as a connection we dialed
     // ourselves — this peer was expected to dial us (per shouldDialPeer),
     // but we still want to exchange clock readings with it.
-    watchTimeSync(connection, label);
+    watchTimeSync(peer, connection);
   });
   timeSyncServer.on('error', (error) => console.error('TimeSyncServer error:', error));
   peer.addServer(timeSyncServer);
@@ -85,7 +87,7 @@ async function main(): Promise<void> {
 
   onServiceAvailableOnce(peer, 'TimeSynchronization', ({ peer: discovered, port }) => {
     TimeSyncConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then((connection) => watchTimeSync(connection, discovered.deviceName))
+      .then((connection) => watchTimeSync(peer, connection))
       .catch((error: unknown) => {
         console.error(`  TimeSync connection to ${discovered.deviceName} failed:`, error);
       });

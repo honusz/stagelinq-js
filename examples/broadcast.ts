@@ -21,18 +21,23 @@
  */
 import { Peer } from '../src/peer.js';
 import { BroadcastConnection, BroadcastServer } from '../src/services/broadcast/index.js';
-import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
-/** Logs every update on a Broadcast connection — same treatment regardless of whether it was dialed or accepted. */
-function watchBroadcast(connection: BroadcastConnection, label: string): void {
+/**
+ * Logs every update on a Broadcast connection — same treatment regardless
+ * of whether it was dialed or accepted. Calls `describeConnection` fresh
+ * rather than closing over a label computed once — see its doc comment
+ * for why that matters for an accepted connection specifically.
+ */
+function watchBroadcast(peer: Peer, connection: BroadcastConnection): void {
   connection.on('update', ({ key, value }) => {
-    console.log(`  <- [${label}] ${key} = ${JSON.stringify(value)}`);
+    console.log(`  <- [${describeConnection(peer, connection)}] ${key} = ${JSON.stringify(value)}`);
   });
   connection.on('error', (error) => {
-    console.error(`  Broadcast connection error (${label}):`, error.message);
+    console.error(`  Broadcast connection error (${describeConnection(peer, connection)}):`, error.message);
   });
   connection.on('close', () => {
-    console.log(`  Broadcast connection to ${label} closed`);
+    console.log(`  Broadcast connection to ${describeConnection(peer, connection)} closed`);
   });
 }
 
@@ -42,12 +47,11 @@ async function main(): Promise<void> {
 
   const broadcastServer = new BroadcastServer(peer.config.deviceId, peer.registry);
   broadcastServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted Broadcast connection from ${label}`);
-    connection.on('connect', (deviceId) => {
-      console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+    console.log(`\nAccepted Broadcast connection from ${connection.remoteAddress ?? 'unknown'}`);
+    connection.on('connect', () => {
+      console.log(`  Peer identified itself as ${describeConnection(peer, connection)}`);
     });
-    watchBroadcast(connection, label);
+    watchBroadcast(peer, connection);
   });
   broadcastServer.on('error', (error) => console.error('BroadcastServer error:', error));
   peer.addServer(broadcastServer);
@@ -56,7 +60,7 @@ async function main(): Promise<void> {
 
   onServiceAvailableOnce(peer, 'Broadcast', ({ peer: discovered, port }) => {
     BroadcastConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then((connection) => watchBroadcast(connection, discovered.deviceName))
+      .then((connection) => watchBroadcast(peer, connection))
       .catch((error: unknown) => {
         console.error(`  Broadcast connection to ${discovered.deviceName} failed:`, error);
       });

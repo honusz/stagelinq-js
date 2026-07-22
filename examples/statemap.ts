@@ -26,7 +26,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
-import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 // A representative slice of Player_States.txt: enough to get a hit
 // regardless of which deck(s) a given peer has loaded, without
@@ -81,23 +81,25 @@ function formatValue(json: string | null): string {
  * treatment for a StateMapConnection regardless of whether we dialed it or
  * accepted it. Which side opened the TCP connection is transport only;
  * watching a peer's state, and rejecting requests for state we don't have,
- * works identically either way.
+ * works identically either way. Every log line calls `describeConnection`
+ * fresh rather than closing over a label computed once — see its doc
+ * comment for why that matters for an accepted connection specifically.
  */
-function watchStateMap(stateMap: StateMapConnection, label: string): void {
-  console.log(`  Watching ${label}'s StateMap, subscribing to ${INTERESTING_STATES.length} states...`);
+function watchStateMap(peer: Peer, stateMap: StateMapConnection): void {
+  console.log(`  Watching ${describeConnection(peer, stateMap)}'s StateMap, subscribing to ${INTERESTING_STATES.length} states...`);
 
   stateMap.on('response', ({ name, json }) => {
-    console.log(`  <- [${stateMap.remoteDeviceId}] ${name} = ${formatValue(json)}`);
+    console.log(`  <- [${describeConnection(peer, stateMap)}] ${name} = ${formatValue(json)}`);
   });
   stateMap.on('request', (name) => {
     console.log(`  Peer requested ${name} — we don't own any real state, rejecting.`);
     stateMap.reject(name);
   });
   stateMap.on('error', (error) => {
-    console.error(`  StateMap connection error (${label}):`, error.message);
+    console.error(`  StateMap connection error (${describeConnection(peer, stateMap)}):`, error.message);
   });
   stateMap.on('close', () => {
-    console.log(`  StateMap connection to ${label} closed`);
+    console.log(`  StateMap connection to ${describeConnection(peer, stateMap)} closed`);
   });
 
   stateMap.requestAll(INTERESTING_STATES);
@@ -109,15 +111,14 @@ async function main(): Promise<void> {
 
   const stateMapServer = new StateMapServer(peer.config.deviceId, peer.registry);
   stateMapServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted StateMap connection from ${label}`);
-    connection.on('connect', (deviceId) => {
-      console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+    console.log(`\nAccepted StateMap connection from ${connection.remoteAddress ?? 'unknown'}`);
+    connection.on('connect', () => {
+      console.log(`  Peer identified itself as ${describeConnection(peer, connection)}`);
     });
     // Same watching behavior as a connection we dialed ourselves — this
     // peer was expected to dial us (per shouldDialPeer), but we still
     // want its state.
-    watchStateMap(connection, label);
+    watchStateMap(peer, connection);
   });
   stateMapServer.on('error', (error) => console.error('StateMapServer error:', error));
   peer.addServer(stateMapServer);
@@ -126,7 +127,7 @@ async function main(): Promise<void> {
 
   onServiceAvailableOnce(peer, 'StateMap', ({ peer: discovered, port }) => {
     StateMapConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then((stateMap) => watchStateMap(stateMap, discovered.deviceName))
+      .then((stateMap) => watchStateMap(peer, stateMap))
       .catch((error: unknown) => {
         console.error(`  StateMap connection to ${discovered.deviceName} failed:`, error);
       });

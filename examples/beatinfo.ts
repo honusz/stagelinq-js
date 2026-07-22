@@ -18,30 +18,33 @@
  */
 import { Peer } from '../src/peer.js';
 import { BeatInfoConnection, BeatInfoServer } from '../src/services/beatinfo/index.js';
-import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
  * Asks for beats and logs whatever comes back — the same treatment for a
  * BeatInfoConnection regardless of whether we dialed it or accepted it,
- * same as StateMap's `watchStateMap`.
+ * same as StateMap's `watchStateMap`. Every log line calls
+ * `describeConnection` fresh rather than closing over a label computed
+ * once — see its doc comment for why that matters for an accepted
+ * connection specifically.
  */
-function watchBeatInfo(connection: BeatInfoConnection, label: string): void {
-  console.log(`  Watching ${label}'s beat clock...`);
+function watchBeatInfo(peer: Peer, connection: BeatInfoConnection): void {
+  console.log(`  Watching ${describeConnection(peer, connection)}'s beat clock...`);
 
   connection.on('beat', ({ clock, decks }) => {
     const decksSummary = decks
       .map((deck, index) => `deck${index + 1}: beat ${deck.beat.toFixed(2)}, ${deck.bpm.toFixed(2)} BPM  Samples ${deck.samplePosition.toFixed(2)}`)
       .join(' | ');
-    console.log(`  <- [${label}] clock ${clock} — ${decksSummary}`);
+    console.log(`  <- [${describeConnection(peer, connection)}] clock ${clock} — ${decksSummary}`);
   });
   connection.on('start', () => {
     console.log(`  Peer asked us to start streaming — we don't own any real deck state, nothing to send.`);
   });
   connection.on('error', (error) => {
-    console.error(`  BeatInfo connection error (${label}):`, error.message);
+    console.error(`  BeatInfo connection error (${describeConnection(peer, connection)}):`, error.message);
   });
   connection.on('close', () => {
-    console.log(`  BeatInfo connection to ${label} closed`);
+    console.log(`  BeatInfo connection to ${describeConnection(peer, connection)} closed`);
   });
 
   connection.start();
@@ -53,15 +56,14 @@ async function main(): Promise<void> {
 
   const beatInfoServer = new BeatInfoServer(peer.config.deviceId, peer.registry);
   beatInfoServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted BeatInfo connection from ${label}`);
-    connection.on('connect', (deviceId) => {
-      console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+    console.log(`\nAccepted BeatInfo connection from ${connection.remoteAddress ?? 'unknown'}`);
+    connection.on('connect', () => {
+      console.log(`  Peer identified itself as ${describeConnection(peer, connection)}`);
     });
     // Same watching behavior as a connection we dialed ourselves — this
     // peer was expected to dial us (per shouldDialPeer), but we still
     // want its beat clock.
-    watchBeatInfo(connection, label);
+    watchBeatInfo(peer, connection);
   });
   beatInfoServer.on('error', (error) => console.error('BeatInfoServer error:', error));
   peer.addServer(beatInfoServer);
@@ -70,7 +72,7 @@ async function main(): Promise<void> {
 
   onServiceAvailableOnce(peer, 'BeatInfo', ({ peer: discovered, port }) => {
     BeatInfoConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then((connection) => watchBeatInfo(connection, discovered.deviceName))
+      .then((connection) => watchBeatInfo(peer, connection))
       .catch((error: unknown) => {
         console.error(`  BeatInfo connection to ${discovered.deviceName} failed:`, error);
       });

@@ -28,6 +28,29 @@ export function describePeer(peer: Peer, deviceId: DeviceId): string {
 }
 
 /**
+ * The best label available for `connection`'s remote peer *right now* —
+ * meant to be called fresh at each log site, not computed once and
+ * closed over. Every `*Connection` class here exposes `remoteDeviceId`
+ * (known immediately for a connection we dialed; only known on an
+ * accepted one once its opening handshake arrives — see any of those
+ * classes' own `remoteDeviceId` doc comment) and `remoteAddress`.
+ *
+ * A dialed connection has `remoteDeviceId` from the start, so this is
+ * friendly immediately. An accepted connection doesn't — briefly, before
+ * its handshake resolves, this falls back to the bare `remoteAddress`
+ * (an IP:port, not a name); calling this again after that handshake
+ * arrives (which every real capture shows happening immediately after
+ * the TCP connection opens, well before any real traffic) picks up the
+ * name on its own, with no separate "peer identified itself" bookkeeping
+ * needed. Closing over a label computed once at accept time doesn't
+ * self-correct this way — that's exactly the "accepted connections stay
+ * labeled by IP forever" gap this replaces.
+ */
+export function describeConnection(peer: Peer, connection: { remoteDeviceId?: DeviceId | undefined; remoteAddress?: string | undefined }): string {
+  return connection.remoteDeviceId ? describePeer(peer, connection.remoteDeviceId) : (connection.remoteAddress ?? 'unknown');
+}
+
+/**
  * Wraps `peer.on('serviceAvailable', ...)` so `handler` only fires once per
  * peer for `serviceName`, even if that peer announces the same service more
  * than once in a burst — confirmed to happen against real hardware (see
