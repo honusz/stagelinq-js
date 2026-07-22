@@ -1,18 +1,22 @@
  # node-stagelinq
 
-A from-scratch Node.js / TypeScript implementation of Denon/inMusic's StageLinq
+A zero-dependency Node.js / TypeScript implementation of Denon/inMusic's StageLinq
 protocol, used by Prime-series DJ hardware (SC5000/SC6000, Prime 2/4/Go,
 X1800/X1850) to share live performance data with lighting, streaming, and
 production software.
 
-This is an independent rewrite — not a fork of, and not aiming for
-compatibility with, any existing StageLinq library. The goals driving the
-design:
+This is a from-scrach implementaion, not a fork or translation of any existing library. Design imformed by the best current understanding of the StageLinq Protocol. Regardless, this project leans heavily on the hard work of many in the community:
+- **icedream** ([@icedream](https://github.com/icedream)) - The OG! Did the first, ground-breaking reverse-engineering work on Stagelinq. Maintainer of the [go-stagelinq](https://github.com/icedream/go-stagelinq/) library
+- **MarByteBeep** ([@MarByteBeep](https://github.com/MarByteBeep)) - Author of the original TypeScript implementation.
+- **Chris Le / Triode** ([@chrisle](https://github.com/chrisle)) - Maintainer of the [StageLinq](https://github.com/chrisle/StageLinq) TypeScript library and creator of the [Now Playing](https://www.nowplayingapp.com/) app
+- **Matt Hite** ([@mhite](https://github.com/mhite)) - [go-stagelinq](https://github.com/icedream/go-stagelinq/) contributor and collaborator in the reverse-engineering of many services
+- **Domas Zelionis** ([@dzelionis](https://github.com/dzelionis)) - Collaborator in the reverse-engineering of the BeatInfo service, and author of it's [Python implementation](https://github.com/dzelionis/denon-stageLinQ-BeatInfo)
+- **DJ LiQuiD iCe** ([@djliquidice](https://www.twitch.tv/djliquidice)) - Active Denon DJ forum member, [Radio host](https://www.youtube.com/@dj.liquidice), whose work and knowledge of the database format have been an invaluable resource
 
-- **Symmetric peers.** A StageLinq device isn't a client that dials into
-  services — it's a peer that can initiate or accept connections for any
-  service. This library models that directly instead of assuming "we always
-  dial out."
+## Design Goals
+- **Protocol correctness.** Strive to replicate the behaviour of devices and 
+  software which use the official StageLinq SDK - On-spec, if we had access to 
+  official the spec, that is... 😉
 - **Lean core.** The core only handles discovery, the shared wire format, and
   connection/service negotiation. It does not track application-level state
   (e.g. "what track is currently playing"), and it doesn't touch the
@@ -23,8 +27,25 @@ design:
   Syncing, Broadcast, FileTransfer) lives in its own folder under
   `src/services/` and only depends on `src/core`, never on another service.
   This is enforced by lint rule, not just convention (see `eslint.config.js`).
+- **Symmetric peers.** A StageLinq network-participant isn't a client that dials 
+  into services, or a server that waits for clients - it's a peer that can initiate 
+  or accept connections; behaviour which is dictated by the numerical relationship 
+  between their deviceIds.
 
-## Status
+## Novel Functionality - Limitless Usabilty
+What cool, new functionality can you accomplish with this library? Here's a short list
+of what we've managed to demonstrate so far:
+- **Browse remote filesystems.** (examples/filetransfer-browse.ts) - Inspired by [@mhite](https://github.com/mhite)'s demonstration, you can traverse a remote source's files and directories via the command line.
+- **Keep downloaded files synced with remote.** (examples/filetransfer-watch.ts) - When a remote player makes changes to a database you've downloaded, it sends a 0x6 DataUpdate message indicating which chunks of the file have changed. This example downloads these chunks, and patches them into the local copy of the file.
+- **Serve your own StateMap states** (*pending*) - If a devices attempts to subscribe to a state from you, you can serve em up.
+
+Have something else in mind? You aren't limited by what we've thought of. The application has freedom to handle responses and craft it's own replies.
+
+## Status: [pre-release]
+While protocol-level behaviour is reasonably stable, the final application interface 
+may (read: will) be changing and evolving as development procedes. We will strive to
+keep examples updated to reflect any major breaking changes, but it is advised not to 
+rely too heavily on this until we reach version 1.0.
 
 Discovery, Directory, and every listed service are implemented and have been
 confirmed working against real hardware (Denon SC6000 players and their
