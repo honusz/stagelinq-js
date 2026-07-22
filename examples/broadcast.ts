@@ -21,7 +21,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { BroadcastConnection, BroadcastServer } from '../src/services/broadcast/index.js';
-import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /** Logs every update on a Broadcast connection — same treatment regardless of whether it was dialed or accepted. */
 function watchBroadcast(connection: BroadcastConnection, label: string): void {
@@ -54,7 +54,7 @@ async function main(): Promise<void> {
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  dedupedServiceAvailable(peer, 'Broadcast', ({ peer: discovered, port }) => {
+  onServiceAvailableOnce(peer, 'Broadcast', ({ peer: discovered, port }) => {
     BroadcastConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
       .then((connection) => watchBroadcast(connection, discovered.deviceName))
       .catch((error: unknown) => {

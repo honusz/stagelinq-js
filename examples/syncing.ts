@@ -23,7 +23,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { SyncingConnection, SyncingServer } from '../src/services/syncing/index.js';
-import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { describePeer, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
  * Logs everything that happens on a Syncing connection — the same
@@ -71,7 +71,7 @@ async function main(): Promise<void> {
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  dedupedServiceAvailable(peer, 'Syncing', ({ peer: discovered, port }) => {
+  onServiceAvailableOnce(peer, 'Syncing', ({ peer: discovered, port }) => {
     SyncingConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
       .then((connection) => watchSyncing(connection, discovered.deviceName))
       .catch((error: unknown) => {

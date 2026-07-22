@@ -33,12 +33,13 @@ export function describePeer(peer: Peer, deviceId: DeviceId): string {
  * than once in a burst — confirmed to happen against real hardware (see
  * docs/PROTOCOL.md's "TimeSync ping/pong" section and the backlog).
  * `Peer.serviceAvailable` itself stays unguarded on purpose (it mirrors the
- * raw wire truth — see its doc comment); dedup is a policy choice for
- * whoever's dialing, which is why it lives here instead. The guard clears
- * when a peer leaves, so a genuine reconnect later in the same process
- * still gets dialed again.
+ * raw wire truth — see its doc comment); the "once per peer" guard here is
+ * a policy choice for whoever's dialing, which is why it lives in this
+ * wrapper instead of on the event itself — hence the name: same event,
+ * but collapsed to firing once. The guard clears when a peer leaves, so a
+ * genuine reconnect later in the same process still gets dialed again.
  */
-export function dedupedServiceAvailable(
+export function onServiceAvailableOnce(
   peer: Peer,
   serviceName: string,
   handler: (event: { peer: DiscoveryPeer; port: number; directory: DirectoryConnection }) => void,
