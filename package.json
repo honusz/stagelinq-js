@@ -50,13 +50,13 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json --watch",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsc -p tsconfig.build.json --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "lint": "eslint .",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.examples.json",
+    "typecheck": "tsc -p tsconfig.json",
     "example:discover": "tsx examples/discover.ts",
     "example:directory": "tsx examples/directory.ts",
     "example:statemap": "tsx examples/statemap.ts",
