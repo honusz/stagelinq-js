@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "A from-scratch, symmetric-peer implementation of the Denon StageLinq protocol for Node.js",
   "type": "module",
+  "author": "honusz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/honusz/node-stagelinq.git"
+  },
+  "bugs": {
+    "url": "https://github.com/honusz/node-stagelinq/issues"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -57,6 +65,7 @@
     "test:coverage": "vitest run --coverage",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json",
+    "prepublishOnly": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run build",
     "example:discover": "tsx examples/discover.ts",
     "example:directory": "tsx examples/directory.ts",
     "example:statemap": "tsx examples/statemap.ts",
@@ -72,6 +81,8 @@
     "stagelinq",
     "denon",
     "prime",
+    "numark",
+    "rane",
     "dj",
     "protocol"
   ],
