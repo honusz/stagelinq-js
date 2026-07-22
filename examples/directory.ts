@@ -19,6 +19,7 @@
 import { DeviceId } from '../src/core/index.js';
 import { Peer } from '../src/peer.js';
 import type { DirectoryConnection } from '../src/services/directory/index.js';
+import { loadConfig } from './config.js';
 import { describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
 /** Same logging for a Directory connection regardless of whether it was dialed or accepted — which side opened the TCP connection doesn't change what we do with it. */
@@ -58,7 +59,8 @@ function handleAcceptedDirectory(peer: Peer, connection: DirectoryConnection): v
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));

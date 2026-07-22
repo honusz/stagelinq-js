@@ -47,7 +47,7 @@ describe('Peer', () => {
     peers.length = 0;
   });
 
-  function makePeer(port: number, otherPort: number, options: ConstructorParameters<typeof Peer>[0] = {}): Peer {
+  function makePeer(port: number, otherPort: number, options: ConstructorParameters<typeof Peer>[0]): Peer {
     const peer = new Peer({
       warmupMs: 50,
       discoveryOptions: discoveryOptionsFor(port, otherPort),

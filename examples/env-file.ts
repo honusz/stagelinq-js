@@ -4,6 +4,10 @@
  * stripped. Deliberately does not support multiline values, variable
  * interpolation, or escape sequences — if config ever needs those, this
  * is the file to replace, not extend.
+ *
+ * Lives here (not `src/core`) because it exists purely to support
+ * `./config.ts`'s `.env` loading — see that file's doc comment for why
+ * this project's core library itself never touches the filesystem.
  */
 
 /** Parses .env-style file contents into a flat key/value map. */

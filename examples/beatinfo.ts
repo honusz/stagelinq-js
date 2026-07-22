@@ -18,6 +18,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { BeatInfoConnection, BeatInfoServer } from '../src/services/beatinfo/index.js';
+import { loadConfig } from './config.js';
 import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
@@ -51,7 +52,8 @@ function watchBeatInfo(peer: Peer, connection: BeatInfoConnection): void {
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const beatInfoServer = new BeatInfoServer(peer.config.deviceId, peer.registry);

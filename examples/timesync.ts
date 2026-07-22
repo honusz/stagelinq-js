@@ -25,6 +25,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { TimeSyncConnection, TimeSyncServer } from '../src/services/timesync/index.js';
+import { loadConfig } from './config.js';
 import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /** Matches the ~125ms ping interval observed in real TimeCode captures — see docs/PROTOCOL.md ("TimeSync ping/pong"). */
@@ -66,7 +67,8 @@ function watchTimeSync(peer: Peer, connection: TimeSyncConnection): void {
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const timeSyncServer = new TimeSyncServer(peer.config.deviceId, peer.registry);

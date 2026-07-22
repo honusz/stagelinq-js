@@ -1,9 +1,29 @@
-import { loadConfig, type StageLinqConfig } from './core/config.js';
 import { DeviceId } from './core/device-id.js';
 import { Discovery, type DiscoveryOptions, type DiscoveryPeer } from './core/discovery.js';
 import { ServiceRegistry } from './core/service-registry.js';
 import { TypedEventEmitter, type EventMap } from './core/typed-emitter.js';
 import { DirectoryConnection, DirectoryServer } from './services/directory/index.js';
+
+/**
+ * Identity and discovery metadata this peer presents to the network.
+ *
+ * Deliberately just a plain data shape with no loading/persistence logic
+ * attached — `Peer` requires one of these to be handed in (see
+ * `PeerOptions.config`) rather than deciding on an application's behalf
+ * how to obtain or persist one. This project's own example scripts load
+ * theirs from `.env`/`process.env` (see `examples/config.ts`), but that's
+ * an application-level policy choice, not something this library should
+ * own: a real application might load this from a database, a different
+ * file format, a hardcoded per-deployment value, or generate a fresh one
+ * every run.
+ */
+export interface StageLinqConfig {
+  /** This device's persistent identity. Whoever supplies this is responsible for keeping it stable across runs, if that matters to them — see this interface's own doc comment above. */
+  deviceId: DeviceId;
+  deviceName: string;
+  softwareName: string;
+  softwareVersion: string;
+}
 
 /**
  * The minimal shape `Peer` needs from a service's server (`StateMapServer`,
@@ -30,8 +50,13 @@ export function defaultShouldDialPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId
 }
 
 export interface PeerOptions {
-  /** Defaults to `loadConfig()`. Pass an explicit one (e.g. in tests) to skip touching `.env`/`process.env`. */
-  config?: StageLinqConfig;
+  /**
+   * Required — `Peer` doesn't load or persist this on your behalf (see
+   * `StageLinqConfig`'s doc comment for why). These example scripts use
+   * `loadConfig()` from `examples/config.ts`; a real application is free
+   * to build a `StageLinqConfig` however suits it.
+   */
+  config: StageLinqConfig;
   /** Defaults to a fresh `ServiceRegistry`. Pass an existing one if something outside `Peer` also needs to read/write it. */
   registry?: ServiceRegistry;
   /** How long to buffer discovered peers before dialing any of them, so they've had a chance to hear our own announcement first — see `docs/PROTOCOL.md` and `examples/directory.ts`'s history for why this matters. Default 2000ms. */
@@ -83,7 +108,7 @@ interface PeerEvents extends EventMap {
  * that wants to bypass `Peer` for one specific thing while still using it
  * for everything else.
  *
- * What `Peer` owns: loading config/creating a registry (unless supplied),
+ * What `Peer` owns: creating a registry (unless supplied),
  * sequencing `listen()` across every registered server before Discovery
  * ever advertises us (getting this order wrong means a peer that dials us
  * the instant it hears our announcement could see an empty service list),
@@ -114,9 +139,9 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   private stopped = false;
   private _discovery: Discovery | undefined;
 
-  constructor(options: PeerOptions = {}) {
+  constructor(options: PeerOptions) {
     super();
-    this.config = options.config ?? loadConfig();
+    this.config = options.config;
     this.registry = options.registry ?? new ServiceRegistry();
     this.warmupMs = options.warmupMs ?? 2000;
     this.shouldDialPeer = options.shouldDialPeer ?? defaultShouldDialPeer;

@@ -10,7 +10,8 @@
  * StateMap, etc. — so it stays the fastest way to manually sanity-check
  * whatever's currently built against real devices.
  */
-import { DISCOVERY_PORT, Discovery, loadConfig, type DiscoveryPeer } from '../src/core/index.js';
+import { DISCOVERY_PORT, Discovery, type DiscoveryPeer } from '../src/core/index.js';
+import { loadConfig } from './config.js';
 
 function describePeer(peer: DiscoveryPeer): string {
   const marker = peer.connectionType === 'DISCOVERER_HOWDY_' ? '+' : '-';

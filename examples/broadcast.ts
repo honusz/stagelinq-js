@@ -21,6 +21,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { BroadcastConnection, BroadcastServer } from '../src/services/broadcast/index.js';
+import { loadConfig } from './config.js';
 import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
@@ -42,7 +43,8 @@ function watchBroadcast(peer: Peer, connection: BroadcastConnection): void {
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const broadcastServer = new BroadcastServer(peer.config.deviceId, peer.registry);

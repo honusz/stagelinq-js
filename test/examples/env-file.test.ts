@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendEnvLine, parseEnvFile } from '../../src/core/env-file.js';
+import { appendEnvLine, parseEnvFile } from '../../examples/env-file.js';
 
 describe('parseEnvFile', () => {
   it('parses simple KEY=VALUE lines', () => {

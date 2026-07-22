@@ -26,6 +26,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
+import { loadConfig } from './config.js';
 import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 // A representative slice of Player_States.txt: enough to get a hit
@@ -106,7 +107,8 @@ function watchStateMap(peer: Peer, stateMap: StateMapConnection): void {
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const stateMapServer = new StateMapServer(peer.config.deviceId, peer.registry);

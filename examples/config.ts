@@ -1,8 +1,21 @@
+/**
+ * Loads (and persists) this peer's identity from `.env`/`process.env` —
+ * moved here from `src/core` on purpose: this was the one place the core
+ * library touched the filesystem at all, and `Peer.config` deciding how
+ * to load/persist a device identity isn't really a protocol-library
+ * concern — it's an application policy choice (a real application might
+ * load it from a database, a different file format, a hardcoded
+ * per-deployment value, or generate a fresh one every run). `Peer` itself
+ * now just requires a `StageLinqConfig` to be handed to it (see
+ * `src/peer.ts`) and does nothing further with it; this module is that
+ * policy choice made concretely for these example scripts specifically.
+ */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DeviceId } from './device-id.js';
+import { DeviceId } from '../src/core/device-id.js';
+import type { StageLinqConfig } from '../src/peer.js';
 import { appendEnvLine, parseEnvFile } from './env-file.js';
 
 const ENV_KEYS = {
@@ -14,15 +27,6 @@ const ENV_KEYS = {
 
 type ConfigKey = keyof typeof ENV_KEYS;
 
-/** Identity and discovery metadata this peer presents to the network. */
-export interface StageLinqConfig {
-  /** This device's persistent identity. Generated once, then reused forever. */
-  deviceId: DeviceId;
-  deviceName: string;
-  softwareName: string;
-  softwareVersion: string;
-}
-
 export interface LoadConfigOptions {
   /** Path to the .env file. Defaults to `.env` in the current working directory. */
   envPath?: string;
@@ -33,7 +37,7 @@ export interface LoadConfigOptions {
 function readOwnPackageVersion(): string {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
-    const packageJsonPath = join(here, '..', '..', 'package.json');
+    const packageJsonPath = join(here, '..', 'package.json');
     const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { version?: string };
     return parsed.version ?? '0.0.0';
   } catch {

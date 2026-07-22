@@ -23,6 +23,7 @@
  */
 import { Peer } from '../src/peer.js';
 import { SyncingConnection, SyncingServer } from '../src/services/syncing/index.js';
+import { loadConfig } from './config.js';
 import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
 
 /**
@@ -56,7 +57,8 @@ function watchSyncing(peer: Peer, connection: SyncingConnection): void {
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const syncingServer = new SyncingServer(peer.config.deviceId, peer.registry);

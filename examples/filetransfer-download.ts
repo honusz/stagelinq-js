@@ -55,6 +55,7 @@ import { basename } from 'node:path';
 import { Peer } from '../src/peer.js';
 import { buildSourcePath, createFileTransferPicker, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
+import { loadConfig } from './config.js';
 import { logFoundPeer, shouldDialPeer } from './shared.js';
 
 function requireTargetPath(): string {
@@ -127,7 +128,8 @@ async function downloadFile(connection: FileTransferConnection, path: string, la
 }
 
 async function main(): Promise<void> {
-  const peer = new Peer({ shouldDialPeer });
+  const config = loadConfig();
+  const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
   console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
