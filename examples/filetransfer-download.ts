@@ -37,13 +37,22 @@
  * Also runs its own FileTransferServer (registered via `peer.addServer`),
  * same as every other example — but unlike BeatInfo/Syncing/Broadcast,
  * this library doesn't implement the *listing/source* role yet (see
- * `FileTransferServer`'s class doc), so an accepted connection here can
- * only log what a peer asked for, not actually answer it.
+ * `FileTransferServer`'s class doc), so an accepted connection here can't
+ * answer what a peer asks it for.
+ *
+ * That accepted connection is still put to use, though: a peer whose
+ * DeviceId always dials (e.g. a `0x0000`-prefixed one — see
+ * `DeviceId.initiatesConnectionTo`) never shows up via `serviceAvailable`,
+ * so this script also runs `downloadFile` against an accepted connection
+ * once its opening handshake reveals who it is (see
+ * `waitForAcceptedDeviceId` in `./filetransfer-shared.ts`), sharing the
+ * same `attempted` dedup set as the dial-out path so a peer reachable
+ * either way is only ever downloaded from once.
  */
 import { writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { Peer } from '../src/peer.js';
-import { buildSourcePath, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
+import { buildSourcePath, downloadAllChunks, resolveSourceName, scriptArgs, waitForAcceptedDeviceId } from './filetransfer-shared.js';
 import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
 import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
@@ -121,11 +130,15 @@ async function main(): Promise<void> {
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
   console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
+  // Shared across both the dial-out and dial-in paths below, so a peer
+  // reachable either way (or somehow both) is only ever downloaded from
+  // once — see this file's own doc comment.
+  const attempted = new Set<string>();
+
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);
   fileTransferServer.on('connection', (connection) => {
     const label = connection.remoteAddress ?? 'unknown';
     console.log(`\nAccepted FileTransfer connection from ${label}`);
-    connection.on('connect', (deviceId) => console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`));
     connection.on('requestStat', ({ operationId, path }) =>
       console.log(`  <- [${label}] RequestStat(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
     );
@@ -133,13 +146,33 @@ async function main(): Promise<void> {
       console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
     );
     watchMiscTraffic(connection, label);
+
+    waitForAcceptedDeviceId(connection)
+      .then(async (deviceId) => {
+        const peerLabel = describePeer(peer, deviceId);
+        console.log(`  Peer identified itself as ${peerLabel}`);
+
+        const key = deviceId.toUuid();
+        if (attempted.has(key)) {
+          console.log('  (already downloaded from this peer via dialing out — ignoring this inbound connection)');
+          return;
+        }
+        attempted.add(key);
+
+        const knownName = peer.getKnownPeer(deviceId)?.deviceName ?? deviceId.toUuid();
+        const sourceName = await resolveSourceName(connection, knownName, sourceSelector);
+        const fullPath = buildSourcePath(sourceName, targetSubPath);
+        await downloadFile(connection, fullPath, knownName);
+      })
+      .catch((error: unknown) => {
+        console.error(`  FileTransfer session with ${label} failed:`, error);
+      });
   });
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));
   peer.addServer(fileTransferServer);
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  const attempted = new Set<string>();
   dedupedServiceAvailable(peer, 'FileTransfer', ({ peer: discovered, port }) => {
     const key = discovered.deviceId.toUuid();
     if (attempted.has(key)) return;

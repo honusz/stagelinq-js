@@ -1,5 +1,10 @@
 /** Small pieces shared between the FileTransfer example scripts specifically — not part of the library's public API. */
-import type { FileTransferConnection } from '../src/services/filetransfer/index.js';
+import { createInterface } from 'node:readline/promises';
+import type { DeviceId } from '../src/core/device-id.js';
+import type { DiscoveryPeer } from '../src/core/discovery.js';
+import type { Peer } from '../src/peer.js';
+import { FileTransferConnection, type FileTransferServer } from '../src/services/filetransfer/index.js';
+import { describePeer } from './shared.js';
 
 /**
  * `process.argv.slice(2)`, but with any literal `--` tokens filtered out.
@@ -78,6 +83,24 @@ export function buildSourcePath(sourceName: string, subPath: string): string {
   return `/${sourceName}${normalizedSubPath}`;
 }
 
+/**
+ * Waits for an *accepted* connection's opening handshake to reveal who
+ * dialed in — the accept-side equivalent of a dial-out path already
+ * knowing a `DiscoveryPeer`'s `deviceId` up front (see `describePeer` in
+ * `./shared.ts`). Needed because a peer whose `DeviceId` makes it always
+ * the one to dial (per `DeviceId.initiatesConnectionTo` — e.g. a
+ * `0x0000`-prefixed id) never shows up via `serviceAvailable`; the only
+ * way this library ever talks to one is by accepting its connection, and
+ * an accepted `FileTransferConnection` doesn't know whose it is until this
+ * handshake arrives (see the `connect` event's own doc comment: it only
+ * ever fires on an accepted connection, once).
+ */
+export function waitForAcceptedDeviceId(connection: FileTransferConnection): Promise<DeviceId> {
+  return new Promise((resolve) => {
+    connection.once('connect', (deviceId) => resolve(deviceId));
+  });
+}
+
 export interface DownloadAllChunksResult {
   /** Every chunk's bytes, concatenated in order — the whole file. */
   data: Buffer;
@@ -125,4 +148,166 @@ export async function downloadAllChunks(connection: FileTransferConnection, oper
   }
   console.log(`\n  done — ${chunks.length} chunk(s), ${received} bytes total.`);
   return { data: Buffer.concat(chunks), chunkSize };
+}
+
+type FileTransferCandidate =
+  | { key: string; label: string; deviceId: DeviceId; kind: 'connected'; connection: FileTransferConnection }
+  | { key: string; label: string; deviceId: DeviceId; kind: 'discovered'; discoveredPeer: DiscoveryPeer; port: number };
+
+export interface FileTransferPicker {
+  /**
+   * Prints every FileTransfer-capable peer known so far — both already
+   * *connected* (accepted inbound) and merely *discovered* (learned via
+   * Directory, not yet dialed) — and prompts for a selection. "r"
+   * reprints the list (more peers may have shown up since), "q" returns
+   * `undefined` rather than forcing the process to exit (matches every
+   * other example here: quitting is a `Ctrl+C` away, not something this
+   * helper decides on a caller's behalf). Picking an already-connected
+   * candidate returns it immediately; picking a merely-discovered one
+   * dials it first — dialing is deferred until a candidate is actually
+   * chosen, not done eagerly for every peer that might show up. Calling
+   * `pick()` again later (e.g. after a caller finishes browsing one peer
+   * and wants to switch to another) reuses the same live candidate list —
+   * a peer already dialed or accepted keeps its open connection rather
+   * than being redialed.
+   */
+  pick(): Promise<{ connection: FileTransferConnection; deviceId: DeviceId; label: string } | undefined>;
+}
+
+/**
+ * Sets up (but doesn't yet prompt for) an interactive picker over every
+ * FileTransfer-capable peer this process knows about, from *either*
+ * direction — see `FileTransferPicker.pick`'s doc comment for the
+ * selection UI itself.
+ *
+ * Why this exists: some real hardware is configured with a `DeviceId` that
+ * makes this software always the numerically higher side (see
+ * `DeviceId.initiatesConnectionTo`), which means this process never dials
+ * *anyone* — every peer, including auxiliary processes like a companion
+ * OfflineAnalyzer, dials *us* instead. In that setup there's no
+ * Directory-learned list to show before anything connects, only whichever
+ * accepted connections have shown up so far, and often more than one at
+ * once. Rather than silently auto-picking whichever happened to resolve
+ * first (this library's earlier behavior), this combines both sources
+ * into one list a caller actually chooses from: `fileTransferServer`'s own
+ * accepted connections (already live) and `peer`'s `serviceAvailable`
+ * events for peers this process dialed out to and could still reach that
+ * way (still just a name/address until actually selected).
+ *
+ * Call this *before* `peer.start()`, so listener registration can't race
+ * a connection or announcement that arrives during Discovery's warmup.
+ * `pick()` itself can be awaited whenever convenient — it just prompts
+ * over whatever the shared candidate list already has, kept live by the
+ * listeners this attaches.
+ *
+ * An accepted connection's own handshake reveals a `deviceId` immediately,
+ * but that alone isn't enough to show a useful label — until Discovery has
+ * also seen this device's own broadcast (`peer.getKnownPeer(deviceId)`),
+ * all this process actually knows about it is a raw uuid. Rather than list
+ * a bare uuid and then have it silently relabel itself moments later, an
+ * accepted connection is held back until `getKnownPeer` resolves (checked
+ * immediately, and again on every subsequent `peerFound`), so every entry
+ * in the list always has a real name. In practice both SC6000 players and
+ * companion OfflineAnalyzer processes broadcast Discovery announcements
+ * regardless of dial direction, so this hasn't been seen to matter — but a
+ * device that somehow dials in over FileTransfer while never once being
+ * seen via Discovery's UDP broadcast would never appear here at all.
+ */
+export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTransferServer): FileTransferPicker {
+  const candidates = new Map<string, FileTransferCandidate>();
+  // Accepted connections whose deviceId Discovery hasn't confirmed yet —
+  // see this function's doc comment for why these are held back rather
+  // than listed immediately.
+  const pendingAccepted = new Map<string, FileTransferConnection>();
+
+  function addConnectedCandidate(deviceId: DeviceId, connection: FileTransferConnection): void {
+    const key = deviceId.toUuid();
+    candidates.set(key, { key, label: `${describePeer(peer, deviceId)} — already connected`, deviceId, kind: 'connected', connection });
+  }
+
+  fileTransferServer.on('connection', (connection) => {
+    waitForAcceptedDeviceId(connection).then((deviceId) => {
+      const key = deviceId.toUuid();
+      if (peer.getKnownPeer(deviceId)) {
+        addConnectedCandidate(deviceId, connection);
+      } else {
+        pendingAccepted.set(key, connection);
+      }
+    });
+  });
+
+  peer.on('peerFound', ({ peer: discoveredPeer }) => {
+    const key = discoveredPeer.deviceId.toUuid();
+    const pendingConnection = pendingAccepted.get(key);
+    if (pendingConnection) {
+      pendingAccepted.delete(key);
+      addConnectedCandidate(discoveredPeer.deviceId, pendingConnection);
+    }
+  });
+
+  peer.on('serviceAvailable', ({ peer: discoveredPeer, serviceName, port }) => {
+    if (serviceName !== 'FileTransfer') return;
+    const key = discoveredPeer.deviceId.toUuid();
+    if (candidates.has(key)) return; // already an accepted connection, or already listed
+    candidates.set(key, {
+      key,
+      label: `${discoveredPeer.deviceName} (${key}) — ${discoveredPeer.softwareName} ${discoveredPeer.softwareVersion}, not yet connected`,
+      deviceId: discoveredPeer.deviceId,
+      kind: 'discovered',
+      discoveredPeer,
+      port,
+    });
+  });
+
+  peer.on('peerLeft', (left) => {
+    candidates.delete(left.deviceId.toUuid());
+    pendingAccepted.delete(left.deviceId.toUuid());
+  });
+
+  return {
+    async pick() {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        for (;;) {
+          const list = [...candidates.values()];
+          console.log('\nFileTransfer peers known so far:');
+          if (list.length === 0) {
+            console.log('  (none yet — waiting for a peer to connect or announce FileTransfer)');
+          } else {
+            list.forEach((candidate, index) => console.log(`  [${index}] ${candidate.label}`));
+          }
+
+          const answer = (await rl.question('\nEnter an index to select, "r" to refresh, or "q" to quit: ')).trim().toLowerCase();
+          if (answer === 'q') return undefined;
+          if (answer === 'r') continue;
+
+          const index = Number(answer);
+          const chosen = Number.isInteger(index) ? list[index] : undefined;
+          if (!chosen) {
+            console.log('  invalid selection');
+            continue;
+          }
+
+          if (chosen.kind === 'connected') {
+            return { connection: chosen.connection, deviceId: chosen.deviceId, label: chosen.label };
+          }
+
+          console.log(`\nDialing ${chosen.label}...`);
+          const connection = await FileTransferConnection.connect(
+            chosen.discoveredPeer.address,
+            chosen.port,
+            peer.config.deviceId,
+            chosen.discoveredPeer.deviceId,
+          );
+          // Upgrade the candidate in place — picking this same peer again
+          // later (e.g. after browsing another one) should reuse this
+          // connection rather than dialing a second, redundant one.
+          candidates.set(chosen.key, { key: chosen.key, label: chosen.label, deviceId: chosen.deviceId, kind: 'connected', connection });
+          return { connection, deviceId: chosen.deviceId, label: chosen.label };
+        }
+      } finally {
+        rl.close();
+      }
+    },
+  };
 }

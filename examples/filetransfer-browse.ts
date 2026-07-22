@@ -1,8 +1,9 @@
 /**
- * Manual test script: an interactive directory browser against the first
- * discovered peer's FileTransfer service, using the `Peer` orchestration
- * layer (see `src/peer.ts`) — same connection pattern as every other
- * example, but this one drives a terminal prompt instead of just watching.
+ * Manual test script: an interactive directory browser against a
+ * FileTransfer peer you pick from a live list, using the `Peer`
+ * orchestration layer (see `src/peer.ts`) — same connection pattern as
+ * every other example, but this one drives a terminal prompt instead of
+ * just watching.
  *
  *   pnpm example:filetransfer-browse
  *
@@ -19,27 +20,51 @@
  * a *file* instead sends `RequestStat`/`RequestFileSize` for it and prints
  * the result, then stays at the same listing — a file has no children to
  * list, so treating it like one would just get an empty/failed `Listing`
- * back.
+ * back. Typing ".." at the root (nothing left to pop) backs all the way out
+ * to the peer picker instead of doing nothing, so switching to a different
+ * device (or re-picking the same one) doesn't require restarting this
+ * script — "q" is the one that actually ends the session.
  *
- * Only the first FileTransfer peer found gets an interactive session
- * (a terminal can only usefully drive one prompt at a time); any others
- * found later are just logged.
+ * Before any of that, this script prompts you to pick *which* peer to
+ * browse from a live, refreshable list — see `createFileTransferPicker` in
+ * `./filetransfer-shared.ts`. That's needed (not just convenient) for some
+ * real hardware: a `DeviceId` chosen so this software always has the
+ * numerically higher id (see `DeviceId.initiatesConnectionTo`) means
+ * *nothing* ever gets dialed out to — every peer, including a companion
+ * OfflineAnalyzer process, dials **us** instead, often more than one at
+ * once, with no Directory-learned list to consult beforehand. The picker
+ * lists both already-accepted connections and peers merely discovered via
+ * Directory (dialing the latter only once actually chosen), so you choose
+ * deliberately instead of this script silently grabbing whichever
+ * connection happened to resolve first.
  */
 import { createInterface } from 'node:readline/promises';
 import { Peer } from '../src/peer.js';
-import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
-import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { createFileTransferPicker } from './filetransfer-shared.js';
+import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
+import { logFoundPeer, shouldDialPeer } from './shared.js';
 
-async function browse(connection: FileTransferConnection, label: string): Promise<void> {
+/** Why `browse()` stopped: "q" ends the whole session, ".." at the root backs out to the peer picker instead. */
+type BrowseOutcome = 'quit' | 'backToPicker';
+
+async function browse(connection: FileTransferConnection, label: string): Promise<BrowseOutcome> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const stack: string[] = [];
   let path = '';
 
-  connection.on('endOfListing', ({ success }) => {
+  // Named so they can be removed again in `finally` — this connection may
+  // be reused across several `browse()` calls (see ".." at the root
+  // backing out to the picker, then the same peer being picked again), and
+  // re-`on`-ing every call without ever removing the previous session's
+  // listeners would print each event once per prior session.
+  const onEndOfListing = ({ success }: { operationId: number; success: boolean }): void => {
     if (!success) console.log('  (EndOfListing flag = failure — not found, or the device is gone)');
-  });
-  connection.on('deviceShutdown', ({ operationId }) => console.log(`  !! DeviceShutdown on operationId ${operationId}`));
-  connection.on('error', (error) => console.error(`  FileTransfer connection error (${label}):`, error.message));
+  };
+  const onDeviceShutdown = ({ operationId }: { operationId: number }): void => console.log(`  !! DeviceShutdown on operationId ${operationId}`);
+  const onError = (error: Error): void => console.error(`  FileTransfer connection error (${label}):`, error.message);
+  connection.on('endOfListing', onEndOfListing);
+  connection.on('deviceShutdown', onDeviceShutdown);
+  connection.on('error', onError);
 
   try {
     for (;;) {
@@ -58,14 +83,13 @@ async function browse(connection: FileTransferConnection, label: string): Promis
       }
 
       const answer = (await rl.question('\nEnter an index to descend, ".." to go up, "q" to quit: ')).trim();
-      if (answer === 'q') break;
+      if (answer === 'q') return 'quit';
       if (answer === '..') {
         const parent = stack.pop();
         if (parent === undefined) {
-          console.log('  already at the root');
-        } else {
-          path = parent;
+          return 'backToPicker';
         }
+        path = parent;
         continue;
       }
       const index = Number(answer);
@@ -102,6 +126,9 @@ async function browse(connection: FileTransferConnection, label: string): Promis
       }
     }
   } finally {
+    connection.off('endOfListing', onEndOfListing);
+    connection.off('deviceShutdown', onDeviceShutdown);
+    connection.off('error', onError);
     rl.close();
   }
 }
@@ -114,7 +141,6 @@ async function main(): Promise<void> {
   fileTransferServer.on('connection', (connection) => {
     const label = connection.remoteAddress ?? 'unknown';
     console.log(`\nAccepted FileTransfer connection from ${label}`);
-    connection.on('connect', (deviceId) => console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`));
     connection.on('requestList', ({ operationId, path }) =>
       console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
     );
@@ -125,27 +151,12 @@ async function main(): Promise<void> {
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));
   peer.addServer(fileTransferServer);
 
+  // Set up before peer.start() so no connection/announcement that arrives
+  // during Discovery's warmup is missed — see createFileTransferPicker's
+  // doc comment.
+  const picker = createFileTransferPicker(peer, fileTransferServer);
+
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
-
-  let started = false;
-  dedupedServiceAvailable(peer, 'FileTransfer', ({ peer: discovered, port }) => {
-    if (started) {
-      console.log(`\n(${discovered.deviceName} also has FileTransfer — already browsing another peer, ignoring this one)`);
-      return;
-    }
-    started = true;
-
-    FileTransferConnection.connect(discovered.address, port, peer.config.deviceId, discovered.deviceId)
-      .then(async (connection) => {
-        await browse(connection, discovered.deviceName);
-        connection.close();
-        console.log('\nDone browsing. Ctrl+C to exit.');
-      })
-      .catch((error: unknown) => {
-        console.error(`  FileTransfer connection to ${discovered.deviceName} failed:`, error);
-      });
-  });
-
   peer.on('dialError', ({ peer: discovered, error }) => {
     console.error(`  Directory connection to ${discovered.deviceName} failed:`, error.message);
   });
@@ -157,7 +168,7 @@ async function main(): Promise<void> {
   peer.directoryServer.on('error', (error) => console.error('DirectoryServer error:', error));
 
   await peer.start();
-  console.log('Announcing our presence and waiting for a StageLinq peer with FileTransfer... (Ctrl+C to stop)');
+  console.log('Announcing our presence and listening for StageLinq peers... (Ctrl+C to stop)');
 
   const shutdown = async (): Promise<void> => {
     console.log('\nShutting down...');
@@ -166,6 +177,27 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+
+  // Loops so ".." from a device's root can back out to the picker and
+  // choose a different (or the same) peer, instead of a one-shot
+  // pick-then-browse-then-exit — see `browse`'s `BrowseOutcome`.
+  for (;;) {
+    const picked = await picker.pick();
+    if (!picked) {
+      console.log('\nNo peer selected. Ctrl+C to exit.');
+      return;
+    }
+
+    const outcome = await browse(picked.connection, picked.label);
+    if (outcome === 'backToPicker') {
+      console.log('\nBack to the peer list...');
+      continue;
+    }
+
+    picked.connection.close();
+    console.log('\nDone browsing. Ctrl+C to exit.');
+    return;
+  }
 }
 
 main().catch((error: unknown) => {

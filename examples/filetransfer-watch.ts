@@ -63,12 +63,20 @@
  * `DataUpdate` traffic, not a fresh operationId per update. This script
  * never sends `TransferComplete`: unlike a one-shot download, a watch is
  * meant to stay open.
+ *
+ * Also watches an *accepted* connection, not just ones this script dials
+ * out to: a peer whose DeviceId always dials (e.g. a `0x0000`-prefixed
+ * one — see `DeviceId.initiatesConnectionTo`) never shows up via
+ * `serviceAvailable`, so `watchFile` also runs once an accepted
+ * connection's opening handshake reveals who it is (see
+ * `waitForAcceptedDeviceId` in `./filetransfer-shared.ts`), sharing the
+ * same `attempted` dedup set as the dial-out path.
  */
 import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Peer } from '../src/peer.js';
-import { buildSourcePath, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
+import { buildSourcePath, downloadAllChunks, resolveSourceName, scriptArgs, waitForAcceptedDeviceId } from './filetransfer-shared.js';
 import { FileTransferConnection, FileTransferServer } from '../src/services/filetransfer/index.js';
 import { dedupedServiceAvailable, describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
 
@@ -170,18 +178,42 @@ async function main(): Promise<void> {
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
   console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
+  // Shared across both the dial-out and dial-in paths below, so a peer
+  // reachable either way is only ever watched once — see this file's own
+  // doc comment.
+  const attempted = new Set<string>();
+
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);
   fileTransferServer.on('connection', (connection) => {
     const label = connection.remoteAddress ?? 'unknown';
     console.log(`\nAccepted FileTransfer connection from ${label}`);
-    connection.on('connect', (deviceId) => console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`));
+    connection.on('error', (error) => console.error(`  FileTransfer connection error (${label}):`, error.message));
+
+    waitForAcceptedDeviceId(connection)
+      .then(async (deviceId) => {
+        console.log(`  Peer identified itself as ${describePeer(peer, deviceId)}`);
+
+        const key = deviceId.toUuid();
+        if (attempted.has(key)) {
+          console.log('  (already watching this peer via dialing out — ignoring this inbound connection)');
+          return;
+        }
+        attempted.add(key);
+
+        const knownName = peer.getKnownPeer(deviceId)?.deviceName ?? deviceId.toUuid();
+        const sourceName = await resolveSourceName(connection, knownName, sourceSelector);
+        const fullPath = buildSourcePath(sourceName, targetSubPath);
+        await watchFile(connection, fullPath, knownName);
+      })
+      .catch((error: unknown) => {
+        console.error(`  FileTransfer session with ${label} failed:`, error);
+      });
   });
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));
   peer.addServer(fileTransferServer);
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
 
-  const attempted = new Set<string>();
   dedupedServiceAvailable(peer, 'FileTransfer', ({ peer: discovered, port }) => {
     const key = discovered.deviceId.toUuid();
     if (attempted.has(key)) return;
