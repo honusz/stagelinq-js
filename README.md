@@ -1,11 +1,10 @@
- # node-stagelinq
-
+# node-stagelinq
 A zero-dependency Node.js / TypeScript implementation of Denon/inMusic's StageLinq
 protocol, used by Prime-series DJ hardware (SC5000/SC6000, Prime 2/4/Go,
 X1800/X1850) to share live performance data with lighting, streaming, and
 production software.
 
-This is a from-scrach implementaion, not a fork or translation of any existing library. Design imformed by the best current understanding of the StageLinq Protocol. Regardless, this project leans heavily on the hard work of many in the community:
+This is a from-scratch implementation, not a fork or translation of any existing library. Design is informed by the best current understanding of the StageLinq protocol. Regardless, this project leans heavily on the hard work of many in the community:
 - **icedream** ([@icedream](https://github.com/icedream)) - The OG! Did the first, ground-breaking reverse-engineering work on Stagelinq. Maintainer of the [go-stagelinq](https://github.com/icedream/go-stagelinq/) library
 - **MarByteBeep** ([@MarByteBeep](https://github.com/MarByteBeep)) - Author of the original TypeScript implementation.
 - **Chris Le / Triode** ([@chrisle](https://github.com/chrisle)) - Maintainer of the [StageLinq](https://github.com/chrisle/StageLinq) TypeScript library and creator of the [Now Playing](https://www.nowplayingapp.com/) app
@@ -16,13 +15,12 @@ This is a from-scrach implementaion, not a fork or translation of any existing l
 ## Design Goals
 - **Protocol correctness.** Strive to replicate the behaviour of devices and 
   software which use the official StageLinq SDK - On-spec, if we had access to 
-  official the spec, that is... 😉
-- **Lean core.** The core only handles discovery, the shared wire format, and
-  connection/service negotiation. It does not track application-level state
-  (e.g. "what track is currently playing"), and it doesn't touch the
-  filesystem either (loading/persisting a device identity is an application
-  policy choice — see `examples/config.ts`) — none of that belongs in the
-  protocol layer.
+  the official spec, that is... 😉
+- **Lean core.** The core sticks to discovery, the wire format, and connection
+  negotiation — it doesn't track application state (what's playing, what's
+  synced) or touch the filesystem. Loading and persisting a device identity is
+  left to the application (see `examples/config.ts`); none of that belongs
+  down here.
 - **Self-contained services.** Each service (StateMap, BeatInfo, TimeSync,
   Syncing, Broadcast, FileTransfer) lives in its own folder under
   `src/services/` and only depends on `src/core`, never on another service.
@@ -32,20 +30,19 @@ This is a from-scrach implementaion, not a fork or translation of any existing l
   or accept connections; behaviour which is dictated by the numerical relationship 
   between their deviceIds.
 
-## Novel Functionality - Limitless Usabilty
+## Novel Functionality - Limitless Usability
 What cool, new functionality can you accomplish with this library? Here's a short list
 of what we've managed to demonstrate so far:
 - **Browse remote filesystems.** (examples/filetransfer-browse.ts) - Inspired by [@mhite](https://github.com/mhite)'s demonstration, you can traverse a remote source's files and directories via the command line.
 - **Keep downloaded files synced with remote.** (examples/filetransfer-watch.ts) - When a remote player makes changes to a database you've downloaded, it sends a 0x6 DataUpdate message indicating which chunks of the file have changed. This example downloads these chunks, and patches them into the local copy of the file.
-- **Serve your own StateMap states** (*pending*) - If a devices attempts to subscribe to a state from you, you can serve em up.
+- **Serve your own StateMap states** (*pending*) - If a device attempts to subscribe to a state from you, you can serve 'em up.
 
 Have something else in mind? You aren't limited by what we've thought of. The application has freedom to handle responses and craft it's own replies.
 
-## Status: [pre-release]
-While protocol-level behaviour is reasonably stable, the final application interface 
-may (read: will) be changing and evolving as development procedes. We will strive to
-keep examples updated to reflect any major breaking changes, but it is advised not to 
-rely too heavily on this until we reach version 1.0.
+## Status: pre-release
+The protocol layer is fairly solid — confirmed against real SC6000 players and their
+OfflineAnalyzer companions. The application-facing API is still finding its shape and
+may change before 1.0.
 
 Discovery, Directory, and every listed service are implemented and have been
 confirmed working against real hardware (Denon SC6000 players and their
@@ -90,11 +87,11 @@ test/
 ## Examples
 
 Every service has a manual test script under `examples/`, meant to run
-against real hardware on the same network — not automated tests (see
-`test/` for those). Each one loads (and, the first time, persists) a
-stable device identity via `.env`, using `examples/config.ts` — see that
-file's doc comment for why that's example-level policy rather than
-something `Peer` decides on your behalf.
+against real hardware on the same network — these aren't automated tests
+(see `test/` for those). Each one loads a stable device identity via `.env`
+on first run, using `examples/config.ts` — see that file's doc comment for
+why that's example-level policy rather than something `Peer` decides for
+you.
 
 ```
 pnpm example:discover                # Discovery only — see what's on the network
@@ -117,14 +114,14 @@ with an interactive picker over every peer seen either way; see
 
 ## Protocol notes
 
-Wire-format facts that are shared across more than one service (the
-DeviceId dial convention, the self-announcement frame shape Directory and
-every other service's connect handshake reuse, TimeAlive semantics) are
-collected in [`docs/PROTOCOL.md`](docs/PROTOCOL.md) rather than repeated
-independently in each service's code. FileTransfer additionally has
+Wire-format facts shared across more than one service — the DeviceId dial
+convention, the self-announcement frame shape every service's connect
+handshake reuses, TimeAlive semantics — live in
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) rather than getting repeated in each
+service's code. FileTransfer also has
 [`docs/FILETRANSFER_FINDINGS.md`](docs/FILETRANSFER_FINDINGS.md), the
 detailed, capture-by-capture evidence trail behind everything
-`PROTOCOL.md` states as confirmed for that service.
+`PROTOCOL.md` calls confirmed for that service.
 
 ## Development
 
