@@ -55,7 +55,7 @@ each one looking like a fresh ask to the other.
 ## Per-service connect handshake
 
 Every service other than Directory itself (StateMap, BeatInfo, TimeSync,
-Syncing, Broadcast, and presumably FileTransfer once implemented) opens its
+Syncing, Broadcast, and FileTransfer) opens its
 connection with a handshake that reuses Directory's `ServiceAnnouncement`
 shape byte-for-byte: `MessageType.ServiceAnnouncement (0x00000000)` +
 16-byte deviceId + network-string service name + uint16 port. Only the
@@ -195,12 +195,97 @@ dot-path helper (lodash's `_.get`, etc.) applied to the parsed object
 would misread it. `decodeBroadcastMessage` splits `key`/`value` up front
 specifically so callers don't have to think about this.
 
+## FileTransfer: file browsing, reads, and live updates
+
+FileTransfer (`src/services/filetransfer/`) is the most complex service
+here: unlike every other service, it multiplexes many independent logical
+operations — a directory browse, a single file read, a long-lived watch —
+over one connection, distinguished by a caller-controlled `operationId`
+rather than a dedicated connection per concern. `operationId` is not a
+per-message sequence number: either peer can send any message type on a
+shared `operationId`, and a real client reuses one `operationId` for an
+entire logical operation (stat → size → every chunk read, or a whole watch
+session) rather than minting a fresh one per message.
+
+After the usual connect handshake, both sides also perform a fixed type-8
+exchange (dialer sends the network string `"2"`, acceptor replies `"1"`) —
+confirmed byte-for-byte across every capture and firmware version seen;
+purpose unconfirmed.
+
+**Reading a file.** `RequestStat` → `FileStat` confirms a path exists and
+its size (most of `FileStat`'s body is still opaque — only `exists` and
+`fileSize` are confirmed fields). `RequestFileSize` → `FileSize` is a
+separate, lighter-weight size confirmation, and it's not optional: it must
+be sent at least once on a given `operationId` before that operationId's
+first `RequestChunkRange` — going straight from `FileStat` to a chunk read
+gets the operationId torn down with `DeviceShutdown`, even though the file
+itself is untouched and still present. `RequestChunkRange` reads one chunk
+at a time — despite its range-shaped wire encoding
+(`startChunkIndex`/`endChunkIndex`), every real request has `start ==
+end`. Chunk size is not a protocol constant (both 4096 and 65536 bytes
+observed, depending on firmware) and must be derived from the length of
+the first chunk response, not assumed ahead of time.
+
+**Browsing.** An empty-path `RequestList` lists the top-level sources
+available (e.g. attached USB drives, named things like `HONUSZ (USB 1)`);
+a non-empty path lists that path's children. Every real path is rooted at
+one of these source names — `/Engine Library/...` alone is not a valid
+path, `/HONUSZ (USB 1)/Engine Library/...` is. Every `Listing` must be
+followed by `EndOfListing` — confirmed required, since a real player
+retries an unanswered `RequestList` forever. Critically, `EndOfListing`
+does not reliably arrive *after* the `Listing` data it terminates; a
+correct client tracks both "a `Listing` with `last == true` has arrived"
+and "`EndOfListing` has arrived" independently and only resolves once both
+are true, regardless of which order they showed up in.
+
+**`DeviceShutdown` tears down one specific `operationId`**, sent once per
+still-open operation whose backing resource disappeared — confirmed
+directly by ejecting a USB drive mid-session and observing one
+`DeviceShutdown` per open operationId in a tight burst. It's not
+exclusively tied to hardware removal, though: it's also what a client gets
+back for a protocol-order violation (see "must be sent at least once"
+above), so it reads more generally as "this operationId is being forcibly
+torn down" than narrowly as "the device is gone."
+
+**Live updates: `PageLock` and `DataUpdate`.** Confirmed end-to-end via
+live hardware testing (loading and playing a track on a real player while
+watching its database file over a separate connection): a watcher
+announces its own lock state on the `operationId` it's watching via
+`PageLock` — `value = 1` means "unlocked, ready to receive updates," `0`
+means "locked" (e.g. because the watcher currently has the file open for
+its own read). The file's owner announces which chunk ranges changed via
+`DataUpdate` (`[u64 count][count × (u64 startChunkIndex, u64
+endChunkIndex)][u64 currentFileSize]`), re-sending the identical
+announcement roughly every 100–150ms for as long as the watcher stays
+locked.
+
+`DataUpdate`'s arrival is not itself the fetch trigger. The real trigger
+is the watcher's own transition to unlocked: confirmed twice via wire
+evidence (a real player requested exactly the most recently announced
+chunk ranges within single-digit milliseconds of sending its own
+`PageLock(1)`) and confirmed a third time via a live end-to-end test of
+this library — fetch the announced ranges and write each response's bytes
+at the byte offset it reports, and a local copy stays a live mirror of the
+remote database. See `examples/filetransfer-watch.ts` for the confirmed
+implementation.
+
+**Not yet settled, deliberately left out of this doc's confirmed-facts
+scope:** the consumer→owner write-back flow (`PushChunkData`/
+`PushComplete`, for a client that doesn't own the disk it's editing) has
+no confirmed condition for ending its retry loop; `Ping`/`PingAck` looks
+like a per-operation liveness check but its exact role is unconfirmed; and
+`PageLock` toggles far more often, in rapid background bursts unrelated to
+any chunk fetch, than the lock-gated update flow above alone would
+suggest — plausibly the sender's own local database being read by
+something else entirely. See `docs/FILETRANSFER_FINDINGS.md` for the full
+evidence trail behind all of the above, including what's still open.
+
 ## Why this is duplicated in code, not shared
 
 Each service under `src/services/` only depends on `src/core`, never on
 another service — enforced by `eslint-plugin-boundaries`, not just
 convention (see the README's "Self-contained services" principle). So even
-though StateMap's, BeatInfo's, TimeSync's, Syncing's, and Broadcast's connect handshakes are byte-identical to
+though StateMap's, BeatInfo's, TimeSync's, Syncing's, Broadcast's, and FileTransfer's connect handshakes are byte-identical to
 Directory's `ServiceAnnouncement` encoding, they can't import Directory's
 codec to produce it — each service's `codec.ts` re-implements those same
 few lines independently. That's intentional, not an oversight: the

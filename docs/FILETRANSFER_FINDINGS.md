@@ -27,7 +27,13 @@ records facts confirmed against real hardware, this file is deliberately a
 mix of solid findings and open theories — once live testing resolves more of
 the "Open questions" section below, the confirmed parts should move into
 `PROTOCOL.md` (matching every other service) and this file can shrink or go
-away.
+away. **That migration has now started:** `PROTOCOL.md` has a full
+`## FileTransfer` section covering wire framing, the connect handshake,
+stat/size/chunked reads, directory browsing, `DeviceShutdown`, and the
+live-tested `PageLock`/`DataUpdate` update flow. This file remains the
+detailed evidence trail underneath (capture-by-capture findings, retracted
+theories, open questions) — read `PROTOCOL.md` first for "what's true,"
+this file for "how we know and what's still unsettled."
 
 Captures referenced below:
 - `fw_old-FLTX-player-player.pcapng` — mixed session: browsing (`RequestList`/`Listing`), a `FileStat`/`FileSize` lookup, and a partial chunked read of `m.db` (non-sequential chunk order).
