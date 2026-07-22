@@ -29,31 +29,36 @@
  * mirrored the file to disk:**
  *   1. Download the whole file once (stat -> fileSize -> every chunk),
  *      writing it to a local mirror under `downloads/`.
- *   2. Send `PageLock(1)` — this marks us "unlocked", i.e. ready to
- *      receive updates. (Confirmed meaning: `PageLock` value `1` sent by
- *      the receiver means "unlocked"; `0` means "locked", e.g. because a
- *      local reader has the file open. This was previously "purpose
- *      unconfirmed, guessed at pause/resume" — see the findings doc for
- *      the wire evidence that resolved it.)
+ *   2. Send `PageLock(0)` — this marks us "locked". (Confirmed meaning:
+ *      `PageLock` value `1` sent by the receiver means "unlocked"; `0`
+ *      means "locked", e.g. because a local reader has the file open.
+ *      This was previously "purpose unconfirmed, guessed at
+ *      pause/resume" — see the findings doc for the wire evidence that
+ *      resolved it.) Starting locked rather than unlocked is itself
+ *      found-live behavior: a source doesn't proactively push
+ *      `DataUpdate` to a receiver that's simply sitting unlocked without
+ *      ever having announced a lock state at all — see
+ *      `announceLockState`'s call site below.
  *   3. Wait for `DataUpdate` — the source announces which chunk ranges
  *      changed (and the file's current total size) by re-sending the same
  *      announcement every ~100-150ms for as long as we stay locked. This
  *      is NOT a synchronous "go fetch right now" signal on its own — the
  *      findings doc's live-tested evidence is explicit that treating it
- *      that way doesn't match observed timing.
- *   4. What *is* synchronous: the instant we send `PageLock(1)`, we fetch
- *      exactly the chunk ranges the most recent `DataUpdate` announced
- *      (within single-digit milliseconds, confirmed twice in a real
- *      capture) and write those bytes into the local mirror at the byte
- *      offset the device itself reports — no re-download of the whole
- *      file needed.
+ *      that way doesn't match observed timing. While locked, every
+ *      `DataUpdate` just gets buffered (see `pendingRanges` below).
+ *   4. What *is* synchronous: the instant we send `PageLock(1)` (i.e.
+ *      unlock), we fetch exactly the chunk ranges the most recent
+ *      `DataUpdate` announced (within single-digit milliseconds, confirmed
+ *      twice in a real capture) and write those bytes into the local
+ *      mirror at the byte offset the device itself reports — no
+ *      re-download of the whole file needed.
  *
  * This script also demonstrates the other half of the mechanism at the
- * interactive prompt: type "lock" to simulate "we're currently reading our
- * own local copy" (sends `PageLock(0)`; any `DataUpdate` that arrives
- * while locked gets buffered, not acted on) and "unlock" to flip back
- * (sends `PageLock(1)` and immediately drains anything that queued up
- * while locked) — matching what a real player's own frequent
+ * interactive prompt: type "unlock" to check for and fetch whatever's
+ * accumulated (sends `PageLock(1)` and immediately drains anything
+ * queued up while locked) and "lock" to go back to buffering (sends
+ * `PageLock(0)`; any `DataUpdate` that arrives while locked gets buffered,
+ * not acted on) — matching what a real player's own frequent
  * `PageLock(1)`/`(0)` toggling during local browsing looks like on the
  * wire (see the findings doc — that toggling is independent background
  * activity, not something bracketing each individual chunk read).
@@ -152,13 +157,21 @@ async function watchFile(connection: FileTransferConnection, path: string, label
   async function announceLockState(nowUnlocked: boolean): Promise<void> {
     unlocked = nowUnlocked;
     connection.sendPageLock(operationId, unlocked ? 1 : 0);
-    console.log(`  -> PageLock(${unlocked ? 1 : 0}) — marking ourselves ${unlocked ? 'unlocked (ready for updates)' : 'locked (simulating a local read in progress)'}`);
+    console.log(`  -> PageLock(${unlocked ? 1 : 0}) — marking ourselves ${unlocked ? 'unlocked (fetching whatever accumulated)' : 'locked (buffering any DataUpdate until unlocked)'}`);
     await drainPendingRanges();
   }
 
-  await announceLockState(true); // default watching state: unlocked, ready for updates
+  // Default watching state is LOCKED, not unlocked — found live: a real
+  // source doesn't proactively push DataUpdate to a receiver that's
+  // simply sitting unlocked and has never announced a lock state change
+  // at all. Starting locked here gets us onto the source's radar right
+  // away (any DataUpdate it sends while we're locked gets buffered, per
+  // drainPendingRanges above); typing "unlock" then actually fetches
+  // whatever accumulated. Without this, a receiver that never manually
+  // locks first just never sees an update, no matter how long it waits.
+  await announceLockState(false);
 
-  console.log('\nWatching for DataUpdate. Type "lock" to simulate a local read in progress, "unlock" to resume, or "q" to stop.');
+  console.log('\nWatching for DataUpdate. When update received, type "unlock" to fetch updates, "lock" to go back to standby, or "q" to stop.');
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
     for (;;) {
