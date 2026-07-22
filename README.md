@@ -1,4 +1,10 @@
 # stagelinq.js
+
+[![CI](https://github.com/honusz/stagelinq-js/actions/workflows/ci.yml/badge.svg)](https://github.com/honusz/stagelinq-js/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/honusz/stagelinq-js/graph/badge.svg)](https://codecov.io/gh/honusz/stagelinq-js)
+[![npm version](https://img.shields.io/npm/v/stagelinq-js.svg)](https://www.npmjs.com/package/stagelinq-js)
+[![license](https://img.shields.io/npm/l/stagelinq-js.svg)](LICENSE)
+
 A zero-dependency Node.js / TypeScript implementation of Denon/inMusic's StageLinq
 protocol, used by Prime-series DJ hardware (SC5000/SC6000, Prime 2/4/Go,
 X1800/X1850) to share live performance data with lighting, streaming, and

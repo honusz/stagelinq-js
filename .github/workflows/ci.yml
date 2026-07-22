@@ -9,6 +9,10 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  id-token: write # lets the coverage upload step authenticate to Codecov via OIDC, no token stored
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -38,6 +42,19 @@ jobs:
 
       - name: Test
         run: pnpm run test
+
+      - name: Test with coverage
+        # Only need one matrix leg to produce/upload a coverage report.
+        if: matrix.node-version == 24
+        run: pnpm run test:coverage
+
+      - name: Upload coverage to Codecov
+        if: matrix.node-version == 24
+        uses: codecov/codecov-action@v6
+        with:
+          directory: ./coverage
+          use_oidc: true
+          fail_ci_if_error: false # don't fail CI just because Codecov isn't configured yet
 
       - name: Build
         run: pnpm run build
