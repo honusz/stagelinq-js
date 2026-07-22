@@ -55,7 +55,7 @@ describe('loadConfig', () => {
   it('falls back to sensible defaults for device name, software name, and version', () => {
     const config = loadConfig({ envPath });
     expect(config.deviceName.length).toBeGreaterThan(0);
-    expect(config.softwareName).toBe('node-stagelinq');
+    expect(config.softwareName).toBe('stagelinq-js');
     expect(config.softwareVersion.length).toBeGreaterThan(0);
   });
 

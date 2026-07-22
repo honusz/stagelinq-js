@@ -77,7 +77,7 @@ export function loadConfig(options: LoadConfigOptions = {}): StageLinqConfig {
   return {
     deviceId,
     deviceName: resolve('deviceName') ?? hostname(),
-    softwareName: resolve('softwareName') ?? 'node-stagelinq',
+    softwareName: resolve('softwareName') ?? 'stagelinq-js',
     softwareVersion: resolve('softwareVersion') ?? readOwnPackageVersion(),
   };
 }

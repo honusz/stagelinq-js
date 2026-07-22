@@ -1,4 +1,4 @@
-# node-stagelinq
+# stagelinq.js
 A zero-dependency Node.js / TypeScript implementation of Denon/inMusic's StageLinq
 protocol, used by Prime-series DJ hardware (SC5000/SC6000, Prime 2/4/Go,
 X1800/X1850) to share live performance data with lighting, streaming, and
