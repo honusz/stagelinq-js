@@ -59,8 +59,30 @@ export interface PeerOptions {
   config: StageLinqConfig;
   /** Defaults to a fresh `ServiceRegistry`. Pass an existing one if something outside `Peer` also needs to read/write it. */
   registry?: ServiceRegistry;
-  /** How long to buffer discovered peers before dialing any of them, so they've had a chance to hear our own announcement first — see `docs/PROTOCOL.md` and `examples/directory.ts`'s history for why this matters. Default 2000ms. */
+  /**
+   * How long to wait after discovering a peer before dialing it (per
+   * `shouldDialPeer`), so it's had a chance to hear our own announcement
+   * first — confirmed against real hardware that a peer which hasn't yet
+   * seen us via Discovery resets a Directory dial rather than replying to
+   * it (see `docs/PROTOCOL.md`). Applies to every peer, not just ones seen
+   * right at startup: a peer that joins the network long after `start()`
+   * has returned gets the exact same grace period as one seen in the
+   * first batch. Default 2000ms.
+   */
   warmupMs?: number;
+  /**
+   * Starting delay before redialing a peer whose Directory connection
+   * failed or dropped, while it's still known via Discovery — doubling
+   * each subsequent attempt, capped at `retryMaxDelayMs`. Confirmed against
+   * real hardware that a peer's Directory service can reset a dial for a
+   * while after it joins the network before it settles down (see
+   * `docs/PROTOCOL.md`); retrying is how this recovers instead of giving up
+   * after the first attempt. Reset back to this value the moment a peer
+   * actually replies with at least one service. Default 1000ms.
+   */
+  retryBaseDelayMs?: number;
+  /** Ceiling for the doubling backoff described on `retryBaseDelayMs`. Default 30000ms. */
+  retryMaxDelayMs?: number;
   /**
    * Decides whether we dial a given peer's Directory port at all. Defaults
    * to the protocol's own DeviceId convention
@@ -87,11 +109,24 @@ interface PeerEvents extends EventMap {
   peerFound: [{ peer: DiscoveryPeer; willDial: boolean }];
   /** A previously-found peer announced it's leaving. Its entries are already removed from `registry` by the time this fires. */
   peerLeft: [DiscoveryPeer];
-  /** We've dialed a peer's Directory (per `shouldDialPeer`) and the connection is up. Kept open until `stop()`; see `docs/PROTOCOL.md`. */
+  /**
+   * We've dialed a peer's Directory (per `shouldDialPeer`) and the TCP
+   * connection is up — not a guarantee the peer will actually reply (see
+   * `dialError`/the retry behavior on `retryBaseDelayMs`). Can fire more
+   * than once for the same peer if an earlier connection failed or dropped
+   * and got redialed. See `docs/PROTOCOL.md`.
+   */
   directoryConnected: [{ peer: DiscoveryPeer; directory: DirectoryConnection }];
   /** A peer we dialed announced one of its services. Fires once per service, whenever it arrives — no polling or fixed-name waiting required. */
   serviceAvailable: [{ peer: DiscoveryPeer; serviceName: string; port: number; directory: DirectoryConnection }];
-  /** Dialing a specific peer's Directory failed (connection refused, etc.) — attributed to that peer, distinct from `error` below. */
+  /**
+   * Dialing a specific peer's Directory failed or an established
+   * connection to it dropped (connection refused, reset, etc.) —
+   * attributed to that peer, distinct from `error` below. Not final: as
+   * long as the peer is still known via Discovery, a redial is already
+   * scheduled by the time this fires (see `retryBaseDelayMs`), so this can
+   * fire repeatedly for the same peer.
+   */
   dialError: [{ peer: DiscoveryPeer; error: Error }];
   /** Infrastructure-level errors not attributable to a specific peer (Discovery's socket, a registered server, ...). */
   error: [Error];
@@ -113,9 +148,11 @@ interface PeerEvents extends EventMap {
  * ever advertises us (getting this order wrong means a peer that dials us
  * the instant it hears our announcement could see an empty service list),
  * the discovered-peer warmup/dedup/exit bookkeeping, the dial-vs-accept
- * decision per peer (`shouldDialPeer`), and keeping each dialed peer's
+ * decision per peer (`shouldDialPeer`), keeping each dialed peer's
  * Directory connection open for its `serviceAvailable` events to keep
- * arriving. What it deliberately does NOT own: the actual protocol
+ * arriving, and redialing (with backoff — see `retryBaseDelayMs`) a
+ * connection that failed or dropped while its peer is still known. What it
+ * deliberately does NOT own: the actual protocol
  * interaction with a peer's service once you have its address/port (that's
  * `StateMapConnection.connect()`, `BeatInfoConnection.connect()`, ... —
  * genuinely service-specific, not something to genericize), and process
@@ -127,14 +164,17 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   readonly directoryServer: DirectoryServer;
 
   private readonly warmupMs: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
   private readonly shouldDialPeer: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
   private readonly discoveryOptions: PeerOptions['discoveryOptions'];
   private readonly extraServers: PeerServiceServer[] = [];
-  private readonly directoryConnectionsList: DirectoryConnection[] = [];
+  private readonly directoryConnectionsList = new Map<string, DirectoryConnection>();
   private readonly seen = new Set<string>();
   private readonly knownPeers = new Map<string, DiscoveryPeer>();
-  private pending: DiscoveryPeer[] = [];
-  private warmedUp = false;
+  private readonly warmupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryDelays = new Map<string, number>();
   private started = false;
   private stopped = false;
   private _discovery: Discovery | undefined;
@@ -144,6 +184,8 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.config = options.config;
     this.registry = options.registry ?? new ServiceRegistry();
     this.warmupMs = options.warmupMs ?? 2000;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? 30000;
     this.shouldDialPeer = options.shouldDialPeer ?? defaultShouldDialPeer;
     this.discoveryOptions = options.discoveryOptions;
     this.directoryServer = new DirectoryServer(this.config.deviceId, this.registry);
@@ -151,7 +193,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
 
   /** Every Directory connection we've dialed out and kept open. Mainly for inspection/debugging — `stop()` already closes these. */
   get directoryConnections(): readonly DirectoryConnection[] {
-    return this.directoryConnectionsList;
+    return Array.from(this.directoryConnectionsList.values());
   }
 
   /**
@@ -193,10 +235,11 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   /**
    * Starts every registered server (Directory first, then whatever was
    * passed to `addServer`), then Discovery — in that order, so nothing
-   * advertises itself before it's actually able to answer. Buffers
-   * discovered peers for `warmupMs` before dialing any of them, then
-   * resolves once that warmup has elapsed (discovery keeps running, and
-   * later-discovered peers are handled immediately from then on).
+   * advertises itself before it's actually able to answer. Resolves as
+   * soon as Discovery is listening and announcing; it doesn't itself wait
+   * out `warmupMs` — every discovered peer gets that same delay applied
+   * individually in `handleDiscoveredPeer`, whether it's seen in the very
+   * first batch or long after `start()` has already returned.
    */
   async start(): Promise<void> {
     if (this.started) {
@@ -225,26 +268,28 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
 
     await this._discovery.listen();
     await this._discovery.announce();
-
-    await new Promise<void>((resolve) => setTimeout(resolve, this.warmupMs));
-    this.warmedUp = true;
-    const toFlush = this.pending;
-    this.pending = [];
-    for (const peer of toFlush) this.handleWarmedPeer(peer);
   }
 
   /**
    * Closes every dialed Directory connection, Discovery, and every
    * registered server (Directory, then whatever was added via
-   * `addServer`). A no-op if `start()` was never called (or failed before
-   * completing), or if `stop()` was already called — nothing left to close
-   * in either case.
+   * `addServer`). Also cancels any peer's still-pending `warmupMs` timer
+   * and any pending redial — without this, a peer discovered (or whose
+   * dial failed) just before `stop()` could still dial out afterward,
+   * opening a connection nothing is left to close. A no-op if `start()`
+   * was never called (or failed before completing), or if `stop()` was
+   * already called — nothing left to close in either case.
    */
   async stop(): Promise<void> {
     if (!this.started || this.stopped) return;
     this.stopped = true;
-    for (const directory of this.directoryConnectionsList) directory.close();
-    this.directoryConnectionsList.length = 0;
+    for (const timer of this.warmupTimers.values()) clearTimeout(timer);
+    this.warmupTimers.clear();
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    this.retryDelays.clear();
+    for (const directory of this.directoryConnectionsList.values()) directory.close();
+    this.directoryConnectionsList.clear();
     if (this._discovery) await this._discovery.close();
     await this.directoryServer.close();
     for (const server of this.extraServers) await server.close();
@@ -262,23 +307,51 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
       this.registry.unregisterDevice(peer.deviceId);
       this.seen.delete(key);
       this.knownPeers.delete(key);
+
+      // A peer that's leaving shouldn't leave anything behind still
+      // ticking: a not-yet-fired warmupMs timer would otherwise still
+      // dial it, and a pending redial would otherwise still retry it,
+      // both against a peer that just told us it's gone.
+      const warmupTimer = this.warmupTimers.get(key);
+      if (warmupTimer) {
+        clearTimeout(warmupTimer);
+        this.warmupTimers.delete(key);
+      }
+      const retryTimer = this.retryTimers.get(key);
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        this.retryTimers.delete(key);
+      }
+      this.retryDelays.delete(key);
+      // Closing here (rather than leaving it for the 'close' handler to
+      // notice on its own) means directoryConnectionsList reflects "who's
+      // actually still around" immediately, not just eventually.
+      this.directoryConnectionsList.get(key)?.close();
+
       this.emit('peerLeft', peer);
       return;
     }
 
-    // Kept up to date regardless of `seen`/warmup below (which only fire
-    // once, to drive dialing) — getKnownPeer() should always reflect
-    // whoever's currently on the network.
+    // Kept up to date regardless of `seen`/the warmup timer below (which
+    // only fires once, to drive dialing) — getKnownPeer() should always
+    // reflect whoever's currently on the network.
     this.knownPeers.set(key, peer);
 
     if (this.seen.has(key)) return;
     this.seen.add(key);
 
-    if (this.warmedUp) {
+    // Every peer gets the same warmupMs grace period before we dial it,
+    // regardless of when it was discovered — confirmed against real
+    // hardware that a peer which hasn't yet seen our own Discovery
+    // announcement resets a Directory dial rather than replying to it
+    // (see docs/PROTOCOL.md). A peer already known when start() was
+    // called and one that joins the network an hour later are treated
+    // identically here; there is no separate "startup batch" anymore.
+    const timer = setTimeout(() => {
+      this.warmupTimers.delete(key);
       this.handleWarmedPeer(peer);
-    } else {
-      this.pending.push(peer);
-    }
+    }, this.warmupMs);
+    this.warmupTimers.set(key, timer);
   }
 
   private handleWarmedPeer(peer: DiscoveryPeer): void {
@@ -287,19 +360,65 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     if (willDial) void this.dialPeer(peer);
   }
 
+  /**
+   * Dials `peer`'s Directory port. Confirmed against real hardware
+   * (`docs/PROTOCOL.md`) that this can fail two ways that aren't
+   * necessarily the peer's fault or ours: the initial connection itself
+   * can be refused/reset, or — since `DirectoryConnection.connect`
+   * resolves as soon as the TCP handshake completes, before any reply —
+   * the connection can come up successfully and then get reset moments
+   * later with no reply ever arriving. Either way, `scheduleRedial`
+   * retries rather than treating one failed attempt as final.
+   */
   private async dialPeer(peer: DiscoveryPeer): Promise<void> {
+    const key = peer.deviceId.toUuid();
     try {
       const directory = await DirectoryConnection.connect(peer.address, peer.servicePort, this.config.deviceId, this.registry);
-      this.directoryConnectionsList.push(directory);
+      this.directoryConnectionsList.set(key, directory);
 
       directory.on('error', (error) => this.emit('dialError', { peer, error }));
       directory.on('service', (service) => {
+        // An actual reply is the strongest signal this attempt genuinely
+        // succeeded (unlike the TCP handshake alone — see this method's
+        // doc comment) — forget any backoff so a *later* drop starts
+        // retrying from retryBaseDelayMs again, not wherever it left off.
+        this.retryDelays.delete(key);
         this.emit('serviceAvailable', { peer, serviceName: service.serviceName, port: service.port, directory });
+      });
+      directory.on('close', () => {
+        this.directoryConnectionsList.delete(key);
+        this.scheduleRedial(peer);
       });
 
       this.emit('directoryConnected', { peer, directory });
     } catch (error) {
       this.emit('dialError', { peer, error: error instanceof Error ? error : new Error(String(error)) });
+      this.scheduleRedial(peer);
     }
+  }
+
+  /**
+   * Retries a dial after a doubling backoff (`retryBaseDelayMs`, capped at
+   * `retryMaxDelayMs`), but only if `peer` is still known via Discovery
+   * and we haven't been stopped — a peer that's left or a stopped `Peer`
+   * has nothing worth retrying. Looks up the *current* `knownPeers` entry
+   * rather than reusing the possibly-stale one passed in, in case the
+   * peer's address/port changed (e.g. it restarted) since the attempt
+   * that's now being retried.
+   */
+  private scheduleRedial(peer: DiscoveryPeer): void {
+    const key = peer.deviceId.toUuid();
+    if (this.stopped) return;
+    const current = this.knownPeers.get(key);
+    if (!current) return;
+
+    const delay = this.retryDelays.get(key) ?? this.retryBaseDelayMs;
+    this.retryDelays.set(key, Math.min(delay * 2, this.retryMaxDelayMs));
+
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(key);
+      void this.dialPeer(current);
+    }, delay);
+    this.retryTimers.set(key, timer);
   }
 }

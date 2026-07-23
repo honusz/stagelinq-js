@@ -23,6 +23,53 @@ ecosystem apps that only ever play one role (e.g. TimeCode/SoundSwitch use
 `0xffffffff`-prefixed IDs specifically so they always get dialed and never
 have to dial out).
 
+## A newly-joined peer can reset a Directory dial for a while, unpredictably
+
+Confirmed against real hardware, across two captures
+(`statemap-late_joining_peer.pcapng`, `statemap-late_joining_peer-not_working.pcapng`):
+a peer dialed too soon after joining the network resets the Directory
+connection rather than replying to it — the TCP handshake completes, our
+usual bare self-introduction goes out, and nothing comes back before a RST
+arrives, typically within about 13ms.
+
+The first capture looked like a pure timing race: we dialed a newly-joined
+SC6000 just 8ms after its first Discovery broadcast arrived — far too soon
+for our own ~1s-interval announcement to have plausibly reached it back —
+and got reset, while a different SC6000 already on the network when we
+started (dialed 9.4s after we first heard it) worked normally. That pointed
+at "wait for mutual Discovery visibility" as the whole fix. The second
+capture ruled that out as the *complete* picture: dialing a different
+late-joining peer a full 2.0 seconds after its first broadcast — respecting
+`Peer`'s `warmupMs` — got the identical RST. Across four attempts total,
+only one succeeded, with no fixed delay distinguishing the successful
+attempt from the failed ones.
+
+Reading: a peer's Directory service can take a variable, not-reliably-bounded
+amount of time to settle in after joining the network, plausibly however
+long its own boot/warmup sequence takes — not something a fixed delay
+before dialing can guarantee past, however long that delay is set to.
+`Peer` (see `src/peer.ts`) still applies `warmupMs` before the *first*
+dial attempt (it doesn't hurt, and covers the mutual-visibility case
+cheaply), but the actual fix is retrying: `Peer` redials with doubling
+backoff (`retryBaseDelayMs`/`retryMaxDelayMs`) for as long as the peer is
+still known via Discovery, rather than treating one reset attempt as
+final. This mirrors observed real ecosystem behavior — the mixer dialing
+Resolume in `docs/DEVICEID_FINDINGS.md` retries at roughly-doubling
+backoff too, rather than giving up after the first try.
+
+A related case, confirmed in a third capture
+(`statemap-late_rejoining_peer-not_working.pcapng`): a peer that was already
+connected can drop and rejoin — silently, with no `DISCOVERER_EXIT_` sent
+first — and get redialed successfully once `Peer`'s retry picks up its
+fresh Discovery re-announcement. The reconnect itself worked; what didn't
+was the application layer noticing the peer's fresh `ServiceAnnouncement` on
+the new connection, because `examples/shared.ts`'s `onServiceAvailableOnce`
+used to dedupe by device id for the peer's entire lifetime, clearing that
+guard only on `peerLeft` — which, since no `DISCOVERER_EXIT_` was ever sent,
+never fired. It now dedupes per `DirectoryConnection` instance instead, so a
+new connection is always treated as fresh regardless of whether `peerLeft`
+ever fires.
+
 ## There is no request/response pair — just one self-announcement frame
 
 Directory's wire format has a single frame shape doing double duty: a bare

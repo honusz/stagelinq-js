@@ -52,31 +52,35 @@ export function describeConnection(peer: Peer, connection: { remoteDeviceId?: De
 
 /**
  * Wraps `peer.on('serviceAvailable', ...)` so `handler` only fires once per
- * peer for `serviceName`, even if that peer announces the same service more
- * than once in a burst — confirmed to happen against real hardware (see
- * docs/PROTOCOL.md's "TimeSync ping/pong" section and the backlog).
- * `Peer.serviceAvailable` itself stays unguarded on purpose (it mirrors the
- * raw wire truth — see its doc comment); the "once per peer" guard here is
- * a policy choice for whoever's dialing, which is why it lives in this
- * wrapper instead of on the event itself — hence the name: same event,
- * but collapsed to firing once. The guard clears when a peer leaves, so a
- * genuine reconnect later in the same process still gets dialed again.
+ * *connection* for `serviceName`, even if that connection announces the
+ * same service more than once in a burst — confirmed to happen against
+ * real hardware (see docs/PROTOCOL.md's "TimeSync ping/pong" section and
+ * the backlog). `Peer.serviceAvailable` itself stays unguarded on purpose
+ * (it mirrors the raw wire truth — see its doc comment); the "once per
+ * connection" guard here is a policy choice for whoever's dialing, which is
+ * why it lives in this wrapper instead of on the event itself — hence the
+ * name: same event, but collapsed to firing once.
+ *
+ * The guard is keyed on the `DirectoryConnection` instance rather than the
+ * peer's device id, so a fresh connection is always treated as fresh — no
+ * "peer left" bookkeeping required. This matters for a peer that silently
+ * drops and reconnects (e.g. `Peer`'s dial retry) without ever sending
+ * `DISCOVERER_EXIT_`: confirmed against real hardware
+ * (statemap-late_rejoining_peer-not_working.pcapng) that `peerLeft` never
+ * fires in that case, so a guard keyed on device id and cleared only by
+ * `peerLeft` swallowed the reconnected peer's real announcement forever.
  */
 export function onServiceAvailableOnce(
   peer: Peer,
   serviceName: string,
   handler: (event: { peer: DiscoveryPeer; port: number; directory: DirectoryConnection }) => void,
 ): void {
-  const dialed = new Set<string>();
+  const announced = new WeakSet<DirectoryConnection>();
   peer.on('serviceAvailable', (event) => {
     if (event.serviceName !== serviceName) return;
-    const key = event.peer.deviceId.toUuid();
-    if (dialed.has(key)) return;
-    dialed.add(key);
+    if (announced.has(event.directory)) return;
+    announced.add(event.directory);
     handler(event);
-  });
-  peer.on('peerLeft', (left) => {
-    dialed.delete(left.deviceId.toUuid());
   });
 }
 

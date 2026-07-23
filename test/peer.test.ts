@@ -219,6 +219,159 @@ describe('Peer', () => {
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
 
+  it('retries a failed dial with backoff instead of giving up after one attempt', async () => {
+    // Confirmed against real hardware (docs/PROTOCOL.md): a peer's
+    // Directory connection can fail or get reset for reasons that resolve
+    // themselves given time (e.g. it's still settling in after joining the
+    // network). This asserts the retry loop itself, independent of that
+    // specific cause — an unreachable fake peer should still get dialed
+    // more than once.
+    const deadPort = await new Promise<number>((resolve) => {
+      const server = net.createServer();
+      server.listen(0, () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => resolve(port));
+      });
+    });
+
+    const dialer = makePeer(52081, 52082, {
+      config: testConfig('dialer'),
+      shouldDialPeer: () => true,
+      warmupMs: 10,
+      retryBaseDelayMs: 30,
+      retryMaxDelayMs: 100,
+    });
+
+    const dialErrors: unknown[] = [];
+    dialer.on('dialError', () => dialErrors.push(undefined));
+
+    await dialer.start();
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const frame = encodeDiscoveryFrame({
+      deviceId: DeviceId.random(),
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: deadPort,
+    });
+    raw.send(frame, 52081, '127.0.0.1');
+
+    // warmupMs (10) + first attempt fails immediately + at least one
+    // 30ms-backoff retry (also failing) should easily fit in 250ms.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(dialErrors.length).toBeGreaterThanOrEqual(2);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it('cancels a pending redial once the peer being retried announces it is leaving', async () => {
+    const deadPort = await new Promise<number>((resolve) => {
+      const server = net.createServer();
+      server.listen(0, () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => resolve(port));
+      });
+    });
+
+    const fakePeerId = DeviceId.random();
+    const dialer = makePeer(52091, 52092, {
+      config: testConfig('dialer'),
+      shouldDialPeer: () => true,
+      warmupMs: 10,
+      retryBaseDelayMs: 50,
+      retryMaxDelayMs: 50,
+    });
+
+    const dialErrors: unknown[] = [];
+    dialer.on('dialError', () => dialErrors.push(undefined));
+
+    await dialer.start();
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const announce = encodeDiscoveryFrame({
+      deviceId: fakePeerId,
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: deadPort,
+    });
+    raw.send(announce, 52091, '127.0.0.1');
+
+    // Let the first attempt fail and a redial get scheduled (50ms out).
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(dialErrors.length).toBeGreaterThanOrEqual(1);
+
+    const peerLeftPromise = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
+    const exit = encodeDiscoveryFrame({
+      deviceId: fakePeerId,
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Disconnect,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: deadPort,
+    });
+    raw.send(exit, 52091, '127.0.0.1');
+    await peerLeftPromise;
+
+    const countAtExit = dialErrors.length;
+    // Long enough that the cancelled redial would have fired (and failed
+    // again) by now if it hadn't actually been cancelled.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(dialErrors.length).toBe(countAtExit);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it('applies the same warmupMs delay to a peer discovered well after start() has already resolved', async () => {
+    // Confirmed against real hardware (see docs/PROTOCOL.md, "A peer must
+    // have heard our Discovery announcement before it accepts a dial"):
+    // dialing a peer within milliseconds of first hearing it — as used to
+    // happen for anything discovered after Peer.start() had returned — got
+    // the connection reset, since there'd been no chance for our own
+    // announcement to reach it yet. This guards against that regressing:
+    // a peer discovered long after start() must still wait warmupMs.
+    const dialerConfig = testConfig('dialer');
+    const latePeerId = DeviceId.random();
+
+    const dialer = makePeer(52071, 52072, {
+      config: dialerConfig,
+      warmupMs: 100,
+      shouldDialPeer: () => false, // only timing of peerFound matters here
+    });
+
+    await dialer.start();
+    // Well past warmupMs, so this peer is discovered nowhere near the
+    // initial startup batch — simulating a genuine late joiner.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    const peerFoundPromise = waitForEvent<{ peer: { deviceId: DeviceId } }>(dialer, 'peerFound');
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const frame = encodeDiscoveryFrame({
+      deviceId: latePeerId,
+      deviceName: 'late-joiner',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: 12345,
+    });
+    const sentAt = Date.now();
+    raw.send(frame, 52071, '127.0.0.1');
+
+    const found = await peerFoundPromise;
+    const elapsed = Date.now() - sentAt;
+
+    expect(found.peer.deviceId.equals(latePeerId)).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(90); // allow a little slack under the 100ms warmupMs
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
   it('throws if addServer is called after start()', async () => {
     const dialer = makePeer(52041, 52042, { config: testConfig('solo') });
     await dialer.start();

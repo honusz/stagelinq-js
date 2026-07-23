@@ -23,6 +23,10 @@ below), so version bumps are more descriptive than contractual for now.
   letting example scripts request a `'high'`/`'low'`/`'mid'` id when
   generating a fresh one. Every example's `main()` now documents both this
   and how to set `STAGELINQ_DEVICE_ID` directly to use a specific id.
+- `Peer` now redials a peer's Directory connection (doubling backoff,
+  `retryBaseDelayMs`/`retryMaxDelayMs`) if it fails or drops, for as long
+  as that peer is still known via Discovery, instead of giving up after
+  one attempt. See `docs/PROTOCOL.md`.
 
 ### Changed
 
@@ -36,6 +40,23 @@ below), so version bumps are more descriptive than contractual for now.
   `service` events.
 - The publish workflow no longer fails if a GitHub Release is (re)created
   for a version already published to npm.
+- `Peer` no longer dials a late-joining peer the instant it's discovered —
+  `warmupMs` now applies individually to every discovered peer, not just
+  the batch seen during `start()`'s original startup window. Confirmed
+  against real hardware this helps but isn't sufficient by itself (see the
+  retry entry above and `docs/PROTOCOL.md`): a peer's Directory service can
+  take a variable, not-reliably-bounded amount of time to settle in after
+  joining the network.
+- `Peer.directoryConnections` no longer retains a stale entry after a
+  connection fails, drops, or its peer announces it's leaving — previously
+  nothing ever removed a `DirectoryConnection` from that list once added.
+- `examples/shared.ts`'s `onServiceAvailableOnce` now dedupes per
+  `DirectoryConnection` instead of per peer device id. A peer that silently
+  drops and reconnects (picked up by `Peer`'s dial retry) without ever
+  sending `DISCOVERER_EXIT_` never fired `peerLeft`, so the old guard —
+  cleared only by `peerLeft` — swallowed its fresh service announcement
+  forever. Confirmed against real hardware
+  (statemap-late_rejoining_peer-not_working.pcapng).
 
 ## [0.1.0] - 2026-07-22
 
