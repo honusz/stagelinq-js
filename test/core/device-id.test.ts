@@ -15,6 +15,36 @@ describe('DeviceId', () => {
     expect(() => DeviceId.fromBuffer(Buffer.alloc(8))).toThrow(RangeError);
   });
 
+  describe('v4 shape', () => {
+    it('shapes a default (mid-tier) random id as a v4 UUID', () => {
+      for (let i = 0; i < 50; i++) {
+        expect(DeviceId.random().hasV4Shape()).toBe(true);
+      }
+    });
+
+    it('preserves v4 shape on high- and low-tier ids too', () => {
+      for (let i = 0; i < 50; i++) {
+        expect(DeviceId.random('high').hasV4Shape()).toBe(true);
+        expect(DeviceId.random('low').hasV4Shape()).toBe(true);
+      }
+    });
+
+    it('forces the leading 6 bytes high or low, stopping before byte 6', () => {
+      const high = DeviceId.random('high').toBuffer();
+      expect(high.subarray(0, 6)).toEqual(Buffer.alloc(6, 0xff));
+
+      const low = DeviceId.random('low').toBuffer();
+      expect(low.subarray(0, 6)).toEqual(Buffer.alloc(6, 0x00));
+    });
+
+    it('reports false for ids that do not match the v4 shape', () => {
+      // Real X1800 mixer id from docs/DEVICEID_FINDINGS.md — deliberately
+      // zeroes the version nibble.
+      const mixerId = DeviceId.fromUuid('00000000-0000-0000-8000-00059501ab6f');
+      expect(mixerId.hasV4Shape()).toBe(false);
+    });
+  });
+
   it('compares equality by value, not identity', () => {
     const bytes = Buffer.alloc(16, 0x07);
     expect(DeviceId.fromBuffer(bytes).equals(DeviceId.fromBuffer(Buffer.from(bytes)))).toBe(true);
