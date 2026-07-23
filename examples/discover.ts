@@ -22,6 +22,10 @@ function describePeer(peer: DiscoveryPeer): string {
 }
 
 async function main(): Promise<void> {
+  // Uses a random 'mid'-tier id by default. To pin it instead, pass
+  // loadConfig({ deviceIdTier: 'high' }) (or 'low') — or set
+  // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
+  // process.env) to use one specific id outright.
   const config = loadConfig();
   console.log(`This peer: ${config.deviceName} (${config.deviceId.toUuid()})`);
   console.log(`Software:  ${config.softwareName} ${config.softwareVersion}`);

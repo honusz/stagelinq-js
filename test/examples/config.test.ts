@@ -101,4 +101,30 @@ describe('loadConfig', () => {
     const config = loadConfig({ envPath });
     expect(config.deviceId.toUuid()).toBe(explicitId);
   });
+
+  describe('deviceIdTier', () => {
+    it('defaults to a mid-tier id when unset', () => {
+      const config = loadConfig({ envPath });
+      expect(config.deviceId.toBuffer().subarray(0, 6)).not.toEqual(Buffer.alloc(6, 0xff));
+      expect(config.deviceId.toBuffer().subarray(0, 6)).not.toEqual(Buffer.alloc(6, 0x00));
+    });
+
+    it('generates a high-tier id when requested', () => {
+      const config = loadConfig({ envPath, deviceIdTier: 'high' });
+      expect(config.deviceId.toBuffer().subarray(0, 6)).toEqual(Buffer.alloc(6, 0xff));
+    });
+
+    it('generates a low-tier id when requested', () => {
+      const config = loadConfig({ envPath, deviceIdTier: 'low' });
+      expect(config.deviceId.toBuffer().subarray(0, 6)).toEqual(Buffer.alloc(6, 0x00));
+    });
+
+    it('has no effect once a device id is already configured', () => {
+      const explicitId = DeviceId.random('low');
+      writeFileSync(envPath, `STAGELINQ_DEVICE_ID=${explicitId.toUuid()}\n`);
+
+      const config = loadConfig({ envPath, deviceIdTier: 'high' });
+      expect(config.deviceId.equals(explicitId)).toBe(true);
+    });
+  });
 });

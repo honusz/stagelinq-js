@@ -14,7 +14,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DeviceId } from '../src/core/device-id.js';
+import { DeviceId, type DeviceIdTier } from '../src/core/device-id.js';
 import type { StageLinqConfig } from '../src/peer.js';
 import { appendEnvLine, parseEnvFile } from './env-file.js';
 
@@ -32,6 +32,19 @@ export interface LoadConfigOptions {
   envPath?: string;
   /** Bypasses process.env and the .env file for the given keys — mainly for tests. */
   overrides?: Partial<Record<ConfigKey, string>>;
+  /**
+   * Which `DeviceId` tier (see `src/core/device-id.ts`) to generate *if*
+   * no device id is already configured anywhere. Defaults to `'mid'`, an
+   * ordinary per-unit random id — pass `'high'`/`'low'` if this example
+   * needs to always be dialed, or always dial out, rather than leaving
+   * that to chance. Has no effect once a device id exists (in
+   * `overrides`, `process.env`, or the `.env` file) — that value is
+   * always used as-is, whatever its shape. To hardcode a specific id
+   * instead of generating one at all, skip this and set
+   * `STAGELINQ_DEVICE_ID` directly (in `.env`, `process.env`, or
+   * `overrides.deviceId`).
+   */
+  deviceIdTier?: DeviceIdTier;
 }
 
 function readOwnPackageVersion(): string {
@@ -52,7 +65,8 @@ function readOwnPackageVersion(): string {
  *
  * `deviceId` is the one value that must be *stable* across runs — it's
  * this device's persistent identity, reused verbatim in discovery frames
- * and in net:// paths. If it isn't set anywhere, one is generated here and
+ * and in net:// paths. If it isn't set anywhere, one is generated here
+ * (see `deviceIdTier` on `LoadConfigOptions` to pick which kind) and
  * appended to the .env file so future runs of this same install reuse it.
  */
 export function loadConfig(options: LoadConfigOptions = {}): StageLinqConfig {
@@ -70,7 +84,7 @@ export function loadConfig(options: LoadConfigOptions = {}): StageLinqConfig {
   if (deviceIdValue !== undefined) {
     deviceId = DeviceId.fromUuid(deviceIdValue);
   } else {
-    deviceId = DeviceId.random();
+    deviceId = DeviceId.random(options.deviceIdTier ?? 'mid');
     writeFileSync(envPath, appendEnvLine(fileContents, ENV_KEYS.deviceId, deviceId.toUuid()), 'utf8');
   }
 

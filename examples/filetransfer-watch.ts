@@ -189,6 +189,10 @@ async function watchFile(connection: FileTransferConnection, path: string, label
 }
 
 async function main(): Promise<void> {
+  // Uses a random 'mid'-tier id by default. To pin it instead, pass
+  // loadConfig({ deviceIdTier: 'high' }) (or 'low') — or set
+  // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
+  // process.env) to use one specific id outright.
   const config = loadConfig();
   const peer = new Peer({ config, shouldDialPeer });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
