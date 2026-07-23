@@ -45,7 +45,19 @@ jobs:
       - name: Build
         run: pnpm run build
 
+      - name: Check if this version is already on npm
+        id: check
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "stagelinq-js@$VERSION" version >/dev/null 2>&1; then
+            echo "Version $VERSION is already published — skipping."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to npm
+        if: steps.check.outputs.already_published == 'false'
         run: pnpm publish --no-git-checks --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
