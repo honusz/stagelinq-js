@@ -82,7 +82,9 @@ examples/          manual, live-testing scripts run against real hardware
 docs/
   PROTOCOL.md               confirmed, cross-service protocol facts
   FILETRANSFER_FINDINGS.md  detailed FileTransfer evidence trail, capture by capture
-  COMPLETED_TASKS.md        archive of completed backlog items
+  DEVICEID_FINDINGS.md      DeviceId structure/generation analysis, capture by capture
+  KNOWN_STATES.md           StateMap paths seen on real hardware, copy-pasteable
+                            into example:statemap
 test/
   core/
   services/
@@ -127,7 +129,12 @@ handshake reuses, TimeAlive semantics — live in
 service's code. FileTransfer also has
 [`docs/FILETRANSFER_FINDINGS.md`](docs/FILETRANSFER_FINDINGS.md), the
 detailed, capture-by-capture evidence trail behind everything
-`PROTOCOL.md` calls confirmed for that service.
+`PROTOCOL.md` calls confirmed for that service. DeviceId structure and
+generation has its own equivalent write-up in
+[`docs/DEVICEID_FINDINGS.md`](docs/DEVICEID_FINDINGS.md). StateMap paths
+observed on real hardware are collected in
+[`docs/KNOWN_STATES.md`](docs/KNOWN_STATES.md) — a good starting point if
+you want to subscribe to something `examples/statemap.ts` doesn't already.
 
 ## Development
 

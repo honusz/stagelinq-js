@@ -62,13 +62,18 @@ export function describeConnection(peer: Peer, connection: { remoteDeviceId?: De
  * name: same event, but collapsed to firing once.
  *
  * The guard is keyed on the `DirectoryConnection` instance rather than the
- * peer's device id, so a fresh connection is always treated as fresh — no
- * "peer left" bookkeeping required. This matters for a peer that silently
- * drops and reconnects (e.g. `Peer`'s dial retry) without ever sending
- * `DISCOVERER_EXIT_`: confirmed against real hardware
- * (statemap-late_rejoining_peer-not_working.pcapng) that `peerLeft` never
- * fires in that case, so a guard keyed on device id and cleared only by
- * `peerLeft` swallowed the reconnected peer's real announcement forever.
+ * peer's device id, so a fresh connection is always treated as fresh
+ * without needing to key off `peerLeft` at all. This used to matter more
+ * than it might look: a peer that silently dropped and reconnected without
+ * ever sending `DISCOVERER_EXIT_` used to never fire `peerLeft` either
+ * (confirmed against real hardware,
+ * statemap-late_rejoining_peer-not_working.pcapng), so a guard keyed on
+ * device id and cleared only by `peerLeft` swallowed the reconnected
+ * peer's real announcement forever. `Peer` now treats a dropped connection
+ * exactly like a `peerLeft` itself (see `docs/PROTOCOL.md`), so that
+ * specific gap is closed either way — but keying this guard on the
+ * connection instance is still the more direct fit: it doesn't need a
+ * second event to agree with it about when a connection is actually new.
  */
 export function onServiceAvailableOnce(
   peer: Peer,

@@ -31,7 +31,9 @@ import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPee
 
 // A representative slice of Player_States.txt: enough to get a hit
 // regardless of which deck(s) a given peer has loaded, without
-// subscribing to every path we know about.
+// subscribing to every path we know about. Swap in whichever paths you
+// actually care about — `docs/KNOWN_STATES.md` has a longer, copy-pasteable
+// list of paths seen on real hardware.
 const INTERESTING_STATES = [
   '/Mixer/ChannelAssignment1',
   '/Mixer/ChannelAssignment2',
