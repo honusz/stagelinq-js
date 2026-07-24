@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import net from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ByteReader, ByteWriter } from '../../src/core/codec.js';
 import { FrameConnection, FrameServer } from '../../src/core/frame-connection.js';
 
@@ -21,6 +22,7 @@ describe('FrameConnection / FrameServer (real TCP over loopback)', () => {
   const connections: FrameConnection<unknown>[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     for (const connection of connections) connection.destroy();
     connections.length = 0;
     await Promise.all(servers.map((server) => server.close()));
@@ -123,6 +125,39 @@ describe('FrameConnection / FrameServer (real TCP over loopback)', () => {
     await acceptedPromise; // accepted connection is intentionally left open, untracked, un-destroyed
 
     await server.close(); // must resolve without an explicit timeout/workaround
+  });
+
+  it('connect() rejects with ETIMEDOUT if the handshake never completes within connectTimeoutMs', async () => {
+    // Simulates dialing a dead/blackholed port — no SYN-ACK, no RST, ever
+    // — the exact scenario that used to leave `Peer`'s retry loop waiting
+    // on the OS's own (far longer, platform-dependent) TCP connect
+    // timeout, confirmed against real hardware taking upwards of a minute
+    // (see docs/PROTOCOL.md). Stubbed rather than pointed at a real
+    // unreachable address, since whether an address actually hangs (vs.
+    // failing fast with e.g. ENETUNREACH) depends on the network the test
+    // happens to run on.
+    vi.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (this: net.Socket) {
+      return this; // never invokes its callback, never emits 'error' or 'connect'
+    } as unknown as net.Socket['connect']);
+
+    const startedAt = Date.now();
+    await expect(FrameConnection.connect('127.0.0.1', 12345, decodeTestFrame, 30)).rejects.toMatchObject({
+      code: 'ETIMEDOUT',
+    });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(25); // allow a touch of slack under the 30ms timeout
+  });
+
+  it('connect() without connectTimeoutMs never times out on its own', async () => {
+    // Confirms the timeout is opt-in: omitting it must not introduce some
+    // default cutoff of its own — a real, successful connection (no stub
+    // involved here) still resolves normally.
+    const server = new FrameServer(decodeTestFrame);
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const client = await FrameConnection.connect('127.0.0.1', port, decodeTestFrame);
+    connections.push(client as FrameConnection<unknown>);
+    expect(client.remotePort).toBe(port);
   });
 
   it('exposes the remote address/port and supports an ephemeral listen port', async () => {

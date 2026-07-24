@@ -84,6 +84,18 @@ export interface PeerOptions {
   /** Ceiling for the doubling backoff described on `retryBaseDelayMs`. Default 30000ms. */
   retryMaxDelayMs?: number;
   /**
+   * How long a single dial attempt's TCP connect is allowed to take before
+   * it's treated as a failure (triggering the same retry-with-backoff as
+   * any other) — see `FrameConnection.connect`'s doc comment. Without this,
+   * dialing a port nothing is listening on anymore (e.g. a peer that
+   * dropped and rejoined with a new one — see `retryBaseDelayMs`'s doc
+   * comment) has to wait out the OS's own TCP connect timeout, confirmed
+   * against real hardware taking upwards of a minute (see
+   * `docs/PROTOCOL.md`) — far longer than any real handshake ever takes on
+   * a LAN. Default 5000ms.
+   */
+  dialTimeoutMs?: number;
+  /**
    * Decides whether we dial a given peer's Directory port at all. Defaults
    * to the protocol's own DeviceId convention
    * (`DeviceId.initiatesConnectionTo`), skipping peers with no advertised
@@ -166,6 +178,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   private readonly warmupMs: number;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
+  private readonly dialTimeoutMs: number;
   private readonly shouldDialPeer: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
   private readonly discoveryOptions: PeerOptions['discoveryOptions'];
   private readonly extraServers: PeerServiceServer[] = [];
@@ -186,6 +199,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.warmupMs = options.warmupMs ?? 2000;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
     this.retryMaxDelayMs = options.retryMaxDelayMs ?? 30000;
+    this.dialTimeoutMs = options.dialTimeoutMs ?? 5000;
     this.shouldDialPeer = options.shouldDialPeer ?? defaultShouldDialPeer;
     this.discoveryOptions = options.discoveryOptions;
     this.directoryServer = new DirectoryServer(this.config.deviceId, this.registry);
@@ -337,7 +351,32 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     // reflect whoever's currently on the network.
     this.knownPeers.set(key, peer);
 
-    if (this.seen.has(key)) return;
+    if (this.seen.has(key)) {
+      // A peer we're already tracking announcing itself again — most
+      // likely it dropped and rejoined with a fresh port. If a redial is
+      // merely *scheduled* right now (still waiting out backoff) rather
+      // than already in flight, there's no reason to keep waiting on
+      // stale info now that fresher info just arrived: cancel the wait
+      // and redial immediately instead. Confirmed against real hardware
+      // (statemap-late_rejoining_peer-working_eventually.pcapng) that
+      // without this, a scheduled retry can sit on backoff for up to
+      // `retryMaxDelayMs` even after Discovery already told us the peer's
+      // current port — only recovering once, by chance, some *later*
+      // retry happened to fire after this same update had already landed.
+      // If a dial is already in flight instead (no timer pending — see
+      // `scheduleRedial`), there's nothing to cancel here; that attempt
+      // still has to fail on its own before a redial (now with this fresh
+      // `peer`, since `scheduleRedial` re-reads `knownPeers` when it
+      // fires) gets scheduled.
+      const retryTimer = this.retryTimers.get(key);
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        this.retryTimers.delete(key);
+        this.retryDelays.delete(key);
+        void this.dialPeer(peer);
+      }
+      return;
+    }
     this.seen.add(key);
 
     // Every peer gets the same warmupMs grace period before we dial it,
@@ -362,18 +401,27 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
 
   /**
    * Dials `peer`'s Directory port. Confirmed against real hardware
-   * (`docs/PROTOCOL.md`) that this can fail two ways that aren't
+   * (`docs/PROTOCOL.md`) that this can fail three ways that aren't
    * necessarily the peer's fault or ours: the initial connection itself
-   * can be refused/reset, or — since `DirectoryConnection.connect`
-   * resolves as soon as the TCP handshake completes, before any reply —
-   * the connection can come up successfully and then get reset moments
-   * later with no reply ever arriving. Either way, `scheduleRedial`
-   * retries rather than treating one failed attempt as final.
+   * can be refused/reset, it can just hang against a dead port until
+   * `dialTimeoutMs` gives up on it (see `FrameConnection.connect`'s doc
+   * comment), or — since `DirectoryConnection.connect` resolves as soon as
+   * the TCP handshake completes, before any reply — the connection can
+   * come up successfully and then get reset moments later with no reply
+   * ever arriving. Either way, `scheduleRedial` retries rather than
+   * treating one failed attempt as final.
    */
   private async dialPeer(peer: DiscoveryPeer): Promise<void> {
     const key = peer.deviceId.toUuid();
     try {
-      const directory = await DirectoryConnection.connect(peer.address, peer.servicePort, this.config.deviceId, this.registry);
+      const directory = await DirectoryConnection.connect(
+        peer.address,
+        peer.servicePort,
+        this.config.deviceId,
+        this.registry,
+        undefined,
+        this.dialTimeoutMs,
+      );
       this.directoryConnectionsList.set(key, directory);
 
       directory.on('error', (error) => this.emit('dialError', { peer, error }));
@@ -399,24 +447,34 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
 
   /**
    * Retries a dial after a doubling backoff (`retryBaseDelayMs`, capped at
-   * `retryMaxDelayMs`), but only if `peer` is still known via Discovery
+   * `retryMaxDelayMs`), but only if the peer is still known via Discovery
    * and we haven't been stopped — a peer that's left or a stopped `Peer`
-   * has nothing worth retrying. Looks up the *current* `knownPeers` entry
-   * rather than reusing the possibly-stale one passed in, in case the
-   * peer's address/port changed (e.g. it restarted) since the attempt
-   * that's now being retried.
+   * has nothing worth retrying. Re-fetches `knownPeers` when the timer
+   * actually *fires*, not when it's scheduled here — a snapshot taken at
+   * schedule time would keep redialing a dead port even after a fresh
+   * Discovery announcement (e.g. the peer restarted with a new one)
+   * arrives before the backoff elapses. Confirmed against real hardware
+   * (statemap-late_rejoining_peer-working_eventually.pcapng): exactly this
+   * caused one retry to hammer a stale port for tens of seconds before, by
+   * chance, a later attempt happened to fire after `knownPeers` had
+   * already been refreshed. `handleDiscoveredPeer` also cancels a pending
+   * retry and redials immediately the moment a fresh announcement for an
+   * already-known peer arrives, so this re-fetch mainly matters for the
+   * case where no such announcement happens to land before this timer
+   * fires anyway.
    */
   private scheduleRedial(peer: DiscoveryPeer): void {
     const key = peer.deviceId.toUuid();
     if (this.stopped) return;
-    const current = this.knownPeers.get(key);
-    if (!current) return;
+    if (!this.knownPeers.has(key)) return;
 
     const delay = this.retryDelays.get(key) ?? this.retryBaseDelayMs;
     this.retryDelays.set(key, Math.min(delay * 2, this.retryMaxDelayMs));
 
     const timer = setTimeout(() => {
       this.retryTimers.delete(key);
+      const current = this.knownPeers.get(key);
+      if (!current) return;
       void this.dialPeer(current);
     }, delay);
     this.retryTimers.set(key, timer);

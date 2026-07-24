@@ -1,6 +1,6 @@
 import net from 'node:net';
 import dgram from 'node:dgram';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Peer } from '../src/peer.js';
 import { DeviceId } from '../src/core/device-id.js';
 import { ConnectionType } from '../src/core/constants.js';
@@ -43,6 +43,7 @@ describe('Peer', () => {
   const peers: Peer[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await Promise.all(peers.map((p) => p.stop()));
     peers.length = 0;
   });
@@ -267,6 +268,54 @@ describe('Peer', () => {
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
 
+  it('gives up on a dial that hangs instead of waiting out the OS connect timeout', async () => {
+    // Confirmed against real hardware (statemap-late_rejoining_peer-working_-still_slow.pcapng,
+    // see docs/PROTOCOL.md): a dial against a stale port left over from
+    // before a peer rejoined doesn't always get refused or reset — it can
+    // just hang, with the OS's own TCP connect timeout (confirmed taking
+    // upwards of a minute) the only thing that eventually gives up on it.
+    // `dialTimeoutMs` bounds that. Stubbed rather than pointed at a real
+    // unreachable address for the same reason as FrameConnection's own
+    // test: whether an address actually hangs depends on the network the
+    // test happens to run on.
+    vi.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (this: net.Socket) {
+      return this; // never invokes its callback, never emits 'error' or 'connect'
+    } as unknown as net.Socket['connect']);
+
+    const dialer = makePeer(52111, 52112, {
+      config: testConfig('dialer'),
+      shouldDialPeer: () => true,
+      warmupMs: 10,
+      dialTimeoutMs: 30,
+      retryMaxDelayMs: 10000, // large enough that this test only ever sees the *first* attempt's timeout, not a retry
+    });
+
+    const dialErrorPromise = waitForEvent<{ error: Error }>(dialer, 'dialError');
+    await dialer.start();
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const frame = encodeDiscoveryFrame({
+      deviceId: DeviceId.random(),
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: 12345,
+    });
+    const sentAt = Date.now();
+    raw.send(frame, 52111, '127.0.0.1');
+
+    const { error } = await dialErrorPromise;
+    const elapsed = Date.now() - sentAt;
+
+    expect((error as NodeJS.ErrnoException).code).toBe('ETIMEDOUT');
+    // warmupMs (10) + dialTimeoutMs (30), with some slack — would otherwise
+    // hang for however long the (stubbed-away) OS connect timeout took.
+    expect(elapsed).toBeLessThan(500);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
   it('cancels a pending redial once the peer being retried announces it is leaving', async () => {
     const deadPort = await new Promise<number>((resolve) => {
       const server = net.createServer();
@@ -325,6 +374,99 @@ describe('Peer', () => {
     expect(dialErrors.length).toBe(countAtExit);
 
     await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it('redials immediately with fresh info when an already-known peer re-announces while a retry is pending', async () => {
+    // Confirmed against real hardware
+    // (statemap-late_rejoining_peer-working_eventually.pcapng): a peer that
+    // rejoins with a new port shouldn't have to wait out the rest of a
+    // backoff scheduled against its old, now-dead port — Discovery already
+    // told us the fresh one by the time that backoff would otherwise
+    // elapse.
+    const deadPort = await new Promise<number>((resolve) => {
+      const server = net.createServer();
+      server.listen(0, () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => resolve(port));
+      });
+    });
+
+    // A real listener this time, so a redial against it can actually
+    // succeed — DirectoryConnection.connect() resolves at the TCP
+    // handshake (see its own doc comment), so no protocol reply is needed
+    // for this. Tracks accepted sockets so cleanup can destroy them
+    // directly: net.Server#close()'s callback otherwise waits for every
+    // accepted connection to end on its own, which the dialer's side of
+    // this one won't do until `peer.stop()` runs in `afterEach` — after
+    // this test body has already returned.
+    const acceptedSockets: net.Socket[] = [];
+    const freshServer = net.createServer((socket) => {
+      acceptedSockets.push(socket);
+      socket.on('error', () => undefined);
+    });
+    const freshPort = await new Promise<number>((resolve) => {
+      freshServer.listen(0, () => {
+        const address = freshServer.address();
+        resolve(typeof address === 'object' && address ? address.port : 0);
+      });
+    });
+
+    const fakePeerId = DeviceId.random();
+    const dialer = makePeer(52101, 52102, {
+      config: testConfig('dialer'),
+      shouldDialPeer: () => true,
+      warmupMs: 10,
+      retryBaseDelayMs: 2000,
+      retryMaxDelayMs: 2000,
+    });
+
+    const dialErrors: unknown[] = [];
+    dialer.on('dialError', () => dialErrors.push(undefined));
+
+    await dialer.start();
+
+    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const deadAnnounce = encodeDiscoveryFrame({
+      deviceId: fakePeerId,
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: deadPort,
+    });
+    raw.send(deadAnnounce, 52101, '127.0.0.1');
+
+    // Let the first attempt fail and a (2s) redial get scheduled.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(dialErrors.length).toBeGreaterThanOrEqual(1);
+    const errorsBeforeReannounce = dialErrors.length;
+
+    const directoryConnectedPromise = waitForEvent<{ peer: { servicePort: number } }>(dialer, 'directoryConnected');
+    const freshAnnounce = encodeDiscoveryFrame({
+      deviceId: fakePeerId,
+      deviceName: 'ghost',
+      connectionType: ConnectionType.Announce,
+      softwareName: 'test',
+      softwareVersion: '0.0.0',
+      servicePort: freshPort,
+    });
+    const reannouncedAt = Date.now();
+    raw.send(freshAnnounce, 52101, '127.0.0.1');
+
+    const connected = await directoryConnectedPromise;
+    const elapsed = Date.now() - reannouncedAt;
+
+    expect(connected.peer.servicePort).toBe(freshPort);
+    // Would take ~2000ms — the scheduled retry's backoff — without the
+    // immediate-redial fix.
+    expect(elapsed).toBeLessThan(500);
+    // No extra failed attempt against the dead port snuck in between.
+    expect(dialErrors.length).toBe(errorsBeforeReannounce);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+    for (const socket of acceptedSockets) socket.destroy();
+    await new Promise<void>((resolve) => freshServer.close(() => resolve()));
   });
 
   it('applies the same warmupMs delay to a peer discovered well after start() has already resolved', async () => {

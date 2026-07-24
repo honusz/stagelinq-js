@@ -193,15 +193,20 @@ export class DirectoryConnection extends TypedEventEmitter<DirectoryConnectionEv
     this.registry.unregisterDevice(deviceId);
   }
 
-  /** Dials out to a peer's Directory port and wraps the connection. */
+  /**
+   * Dials out to a peer's Directory port and wraps the connection.
+   * `connectTimeoutMs` bounds only the TCP connect itself — see
+   * `FrameConnection.connect`'s doc comment.
+   */
   static async connect(
     host: string,
     port: number,
     ourDeviceId: DeviceId,
     registry?: ServiceRegistry,
     announceDebounceMs?: number,
+    connectTimeoutMs?: number,
   ): Promise<DirectoryConnection> {
-    const raw = await FrameConnection.connect(host, port, decodeDirectoryMessage);
+    const raw = await FrameConnection.connect(host, port, decodeDirectoryMessage, connectTimeoutMs);
     return new DirectoryConnection(raw, ourDeviceId, registry, announceDebounceMs);
   }
 }

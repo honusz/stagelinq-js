@@ -27,6 +27,13 @@ below), so version bumps are more descriptive than contractual for now.
   `retryBaseDelayMs`/`retryMaxDelayMs`) if it fails or drops, for as long
   as that peer is still known via Discovery, instead of giving up after
   one attempt. See `docs/PROTOCOL.md`.
+- `FrameConnection.connect()`/`DirectoryConnection.connect()` accept an
+  optional connect-phase timeout, exposed on `Peer` as `dialTimeoutMs`
+  (default 5000ms). Bounds only the TCP connect race itself — never a
+  general idle-connection timeout. Without it, a dial against a dead port
+  (e.g. left over from before a peer rejoined with a new one) has to wait
+  out the OS's own TCP connect timeout, confirmed against real hardware
+  taking upwards of a minute. See `docs/PROTOCOL.md`.
 
 ### Changed
 
@@ -57,6 +64,15 @@ below), so version bumps are more descriptive than contractual for now.
   cleared only by `peerLeft` — swallowed its fresh service announcement
   forever. Confirmed against real hardware
   (statemap-late_rejoining_peer-not_working.pcapng).
+- `Peer`'s redial of a dropped/failed Directory connection no longer keeps
+  hammering a stale port after a peer rejoins with a new one. Previously
+  `scheduleRedial` closed over a `knownPeers` snapshot taken when the retry
+  was scheduled rather than when it fired, and a re-announcement of an
+  already-known peer didn't interrupt a pending retry — together these
+  could stretch recovery out to a minute or more even though Discovery
+  already had the peer's fresh port the whole time. Confirmed against real
+  hardware (statemap-late_rejoining_peer-working_eventually.pcapng); see
+  `docs/PROTOCOL.md`.
 
 ## [0.1.0] - 2026-07-22
 

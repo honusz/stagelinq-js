@@ -69,14 +69,43 @@ export class FrameConnection<T> extends TypedEventEmitter<FrameConnectionEvents<
     this.socket.destroy();
   }
 
-  /** Dials out to a remote peer and wraps the resulting socket. */
-  static async connect<T>(host: string, port: number, decode: FrameDecoder<T>): Promise<FrameConnection<T>> {
+  /**
+   * Dials out to a remote peer and wraps the resulting socket.
+   *
+   * `connectTimeoutMs`, if given, bounds only the connect *race* — nothing
+   * past this method cares about it, and it's cleared the moment the
+   * handshake completes, so it never becomes a general idle-connection
+   * timeout (Directory connections in particular stay open indefinitely on
+   * purpose — see `DirectoryConnection`'s class doc). Without this, a dial
+   * against a port nothing is listening on anymore (e.g. a peer that
+   * restarted with a new one) has to wait out the OS's own TCP connect
+   * timeout, which can be dramatically longer than any real handshake ever
+   * takes — confirmed against real hardware taking upwards of a minute
+   * (see `docs/PROTOCOL.md`).
+   */
+  static async connect<T>(host: string, port: number, decode: FrameDecoder<T>, connectTimeoutMs?: number): Promise<FrameConnection<T>> {
     const socket = new net.Socket();
     await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => reject(error);
+      const cleanup = (): void => {
+        socket.removeListener('error', onError);
+        socket.removeListener('timeout', onTimeout);
+        socket.setTimeout(0);
+      };
+      const onError = (error: Error): void => {
+        cleanup();
+        reject(error);
+      };
+      const onTimeout = (): void => {
+        cleanup();
+        socket.destroy();
+        const error = new Error(`connect ETIMEDOUT ${host}:${port}`);
+        (error as NodeJS.ErrnoException).code = 'ETIMEDOUT';
+        reject(error);
+      };
+      if (connectTimeoutMs !== undefined) socket.setTimeout(connectTimeoutMs, onTimeout);
       socket.once('error', onError);
       socket.connect(port, host, () => {
-        socket.removeListener('error', onError);
+        cleanup();
         resolve();
       });
     });

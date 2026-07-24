@@ -70,6 +70,58 @@ never fired. It now dedupes per `DirectoryConnection` instance instead, so a
 new connection is always treated as fresh regardless of whether `peerLeft`
 ever fires.
 
+A fourth capture (`statemap-late_rejoining_peer-working_eventually.pcapng`)
+caught the redial itself being slow, even though it eventually succeeded.
+The peer dropped cleanly (FIN on both its Directory and StateMap sockets),
+and `Peer` scheduled a redial roughly a second later — but against the
+*old* Directory port, because `scheduleRedial` closed over a `knownPeers`
+snapshot taken when the retry was scheduled rather than when it actually
+fired. That redial hung on the dead port for 35 real seconds (the OS's own
+SYN retransmissions, doubling roughly 1s→2s→4s→8s→16s, before finally
+getting an RST), then a second redial against the same stale port failed
+immediately, and only the *third* attempt — by which point a fresh
+Discovery announcement had finally arrived — succeeded, on a completely
+different port. Total recovery time: about 70 seconds, almost all of it
+spent retrying a port the peer wasn't listening on anymore, despite fresh
+information about its real port already being available via Discovery.
+
+Fixed two ways: `scheduleRedial`'s timer now re-reads `knownPeers` at fire
+time instead of schedule time, so a retry always dials whatever's freshest
+by the time it actually runs; and `handleDiscoveredPeer` now cancels a
+pending retry and redials immediately the moment an already-known peer
+re-announces itself, rather than waiting out the rest of that retry's
+backoff. Not fully solved by either: if a redial is already *in flight*
+(mid-connect, not just scheduled) when a fresh re-announcement arrives,
+there's currently no way to cancel that specific attempt — it still has to
+fail on its own first, same as before, just with correct info waiting for
+whatever attempt comes after it.
+
+That remaining gap turned out to matter more than expected. A fifth
+capture (`statemap-late_rejoining_peer-working_-still_slow.pcapng`) showed
+the same rejoin scenario still taking about 75 seconds to recover, even
+with both fixes above in place: the very first redial after the peer
+dropped had already gone out (against its old port, the only info
+available at that moment) by the time a fresh re-announcement arrived, so
+there was nothing left to cancel — that one in-flight attempt just hung.
+The OS retransmitted its SYN with doubling backoff (1s→1s→1s→1s→1s→2s→4s→
+8s→16s→32s, 11 attempts) for 67 seconds before finally giving up with
+`ETIMEDOUT`. The very next redial after that succeeded in under nine
+seconds, on a completely different port — confirming the earlier fixes
+work exactly as intended once a dial attempt actually gets a chance to
+run; the OS's own connect timeout, not anything in this library's retry
+logic, was what made this one still slow.
+
+Fixed by giving a dial attempt its own timeout — `Peer`'s `dialTimeoutMs`
+(default 5000ms), threaded down through `DirectoryConnection.connect` to
+`FrameConnection.connect`'s new `connectTimeoutMs` parameter. It only
+bounds the connect race itself (cleared the instant the handshake
+completes), never becoming a general idle-connection timeout — Directory
+connections are meant to stay open indefinitely (see "There is no
+request/response pair" below). A dial against a dead port now fails fast
+enough that the retry logic gets a chance to act on fresh information
+within a few seconds, instead of however long the OS's own TCP retry
+schedule happens to take.
+
 ## There is no request/response pair — just one self-announcement frame
 
 Directory's wire format has a single frame shape doing double duty: a bare
