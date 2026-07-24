@@ -5,7 +5,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't yet follow strict semver guarantees (see the alpha note
 below), so version bumps are more descriptive than contractual for now.
 
-## [Unreleased]
+## [0.2.0] - 2026-07-24
 
 ### Added
 
