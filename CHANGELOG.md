@@ -70,6 +70,13 @@ below), so version bumps are more descriptive than contractual for now.
   retry hanging for over a minute
   (statemap-late_rejoining_peer-working_-still_slow.pcapng). See
   `docs/PROTOCOL.md`.
+- `examples/filetransfer-shared.ts`'s `FileTransferPicker` no longer drops
+  an already-connected candidate from its list on account of an unrelated
+  Directory dial dropping. Since `peerLeft` now fires on any dropped/failed
+  dial (see the entry above), the picker's old "clear this peer's
+  candidate on `peerLeft`" handler could remove a peer whose FileTransfer
+  connection was still perfectly healthy. A `'connected'` candidate now
+  only disappears when its own connection actually closes or errors.
 
 ## [0.1.0] - 2026-07-22
 

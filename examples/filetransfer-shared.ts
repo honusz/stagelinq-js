@@ -223,6 +223,19 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
   function addConnectedCandidate(deviceId: DeviceId, connection: FileTransferConnection): void {
     const key = deviceId.toUuid();
     candidates.set(key, { key, label: `${describePeer(peer, deviceId)} — already connected`, deviceId, kind: 'connected', connection });
+    // A 'connected' candidate's own connection is what should decide when
+    // it disappears from here, not peerLeft (see that handler below) — its
+    // health is independent of whatever's happening on a separate
+    // Directory dial to the same peer. The identity check guards against a
+    // stale listener from a since-replaced connection (e.g. this same peer
+    // reconnecting later under the same key) undoing bookkeeping that's
+    // already moved on.
+    const forget = (): void => {
+      const current = candidates.get(key);
+      if (current?.kind === 'connected' && current.connection === connection) candidates.delete(key);
+    };
+    connection.on('close', forget);
+    connection.on('error', forget);
   }
 
   fileTransferServer.on('connection', (connection) => {
@@ -230,9 +243,17 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
       const key = deviceId.toUuid();
       if (peer.getKnownPeer(deviceId)) {
         addConnectedCandidate(deviceId, connection);
-      } else {
-        pendingAccepted.set(key, connection);
+        return;
       }
+      pendingAccepted.set(key, connection);
+      // Discovery might never confirm this one, or might take a while —
+      // if the connection itself ends first, there's nothing left to wait
+      // for it to be promoted into (same reasoning as addConnectedCandidate).
+      const forgetPending = (): void => {
+        if (pendingAccepted.get(key) === connection) pendingAccepted.delete(key);
+      };
+      connection.on('close', forgetPending);
+      connection.on('error', forgetPending);
     });
   });
 
@@ -260,8 +281,15 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
   });
 
   peer.on('peerLeft', (left) => {
-    candidates.delete(left.deviceId.toUuid());
-    pendingAccepted.delete(left.deviceId.toUuid());
+    // Only a 'discovered' (not yet dialed) candidate's info can actually go
+    // stale here — an already-connected one, or one still waiting in
+    // pendingAccepted to be confirmed, has its own independent connection
+    // whose own close/error is what should decide when it disappears (see
+    // addConnectedCandidate and the fileTransferServer 'connection' handler
+    // above). A Directory-only signal like this isn't evidence that
+    // connection is unhealthy.
+    const key = left.deviceId.toUuid();
+    if (candidates.get(key)?.kind === 'discovered') candidates.delete(key);
   });
 
   return {
@@ -301,8 +329,11 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
           );
           // Upgrade the candidate in place — picking this same peer again
           // later (e.g. after browsing another one) should reuse this
-          // connection rather than dialing a second, redundant one.
-          candidates.set(chosen.key, { key: chosen.key, label: chosen.label, deviceId: chosen.deviceId, kind: 'connected', connection });
+          // connection rather than dialing a second, redundant one. Routed
+          // through addConnectedCandidate so this connection's own
+          // close/error is tracked the same way as any other 'connected'
+          // candidate (see that function's doc comment).
+          addConnectedCandidate(chosen.deviceId, connection);
           return { connection, deviceId: chosen.deviceId, label: chosen.label };
         }
       } finally {
