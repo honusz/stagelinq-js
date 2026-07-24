@@ -220,13 +220,11 @@ describe('Peer', () => {
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
 
-  it('retries a failed dial with backoff instead of giving up after one attempt', async () => {
-    // Confirmed against real hardware (docs/PROTOCOL.md): a peer's
-    // Directory connection can fail or get reset for reasons that resolve
-    // themselves given time (e.g. it's still settling in after joining the
-    // network). This asserts the retry loop itself, independent of that
-    // specific cause — an unreachable fake peer should still get dialed
-    // more than once.
+  it('forgets a peer after a failed dial instead of retrying it directly', async () => {
+    // Confirmed against real hardware (docs/PROTOCOL.md): recovering a
+    // failed dial isn't Peer's own job anymore — a failure is treated
+    // exactly like the peer leaving (peerLeft), and the only way it gets
+    // dialed again is a fresh Discovery announcement (see the class doc).
     const deadPort = await new Promise<number>((resolve) => {
       const server = net.createServer();
       server.listen(0, () => {
@@ -240,12 +238,11 @@ describe('Peer', () => {
       config: testConfig('dialer'),
       shouldDialPeer: () => true,
       warmupMs: 10,
-      retryBaseDelayMs: 30,
-      retryMaxDelayMs: 100,
     });
 
     const dialErrors: unknown[] = [];
     dialer.on('dialError', () => dialErrors.push(undefined));
+    const peerLeftPromise = waitForEvent<unknown>(dialer, 'peerLeft');
 
     await dialer.start();
 
@@ -260,10 +257,13 @@ describe('Peer', () => {
     });
     raw.send(frame, 52081, '127.0.0.1');
 
-    // warmupMs (10) + first attempt fails immediately + at least one
-    // 30ms-backoff retry (also failing) should easily fit in 250ms.
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(dialErrors.length).toBeGreaterThanOrEqual(2);
+    await peerLeftPromise;
+
+    // Long enough that a retry-with-backoff system would already have
+    // fired a second attempt by now — there should be exactly one
+    // dialError, since nothing here re-announces the peer.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(dialErrors.length).toBe(1);
 
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
@@ -287,10 +287,10 @@ describe('Peer', () => {
       shouldDialPeer: () => true,
       warmupMs: 10,
       dialTimeoutMs: 30,
-      retryMaxDelayMs: 10000, // large enough that this test only ever sees the *first* attempt's timeout, not a retry
     });
 
     const dialErrorPromise = waitForEvent<{ error: Error }>(dialer, 'dialError');
+    const peerLeftPromise = waitForEvent<unknown>(dialer, 'peerLeft');
     await dialer.start();
 
     const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -306,6 +306,7 @@ describe('Peer', () => {
     raw.send(frame, 52111, '127.0.0.1');
 
     const { error } = await dialErrorPromise;
+    await peerLeftPromise; // a failed dial is treated as the peer leaving, not retried directly
     const elapsed = Date.now() - sentAt;
 
     expect((error as NodeJS.ErrnoException).code).toBe('ETIMEDOUT');
@@ -316,27 +317,109 @@ describe('Peer', () => {
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
 
-  it('cancels a pending redial once the peer being retried announces it is leaving', async () => {
-    const deadPort = await new Promise<number>((resolve) => {
-      const server = net.createServer();
+  it('reconnects via Discovery re-announcement after a dropped connection, through the same warmupMs as any new peer', async () => {
+    // Confirmed against real hardware (docs/PROTOCOL.md): recovering a
+    // dropped connection isn't Peer retrying it directly anymore — a drop
+    // is treated exactly like the peer leaving (peerLeft), and the peer's
+    // own next Discovery announcement (which real devices keep sending
+    // regardless of any TCP connection state) drives an ordinary new dial,
+    // through the same warmupMs grace period as any freshly-discovered peer.
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    const dialer = makePeer(52121, 52122, { config: lower, warmupMs: 100 });
+    const acceptor = makePeer(52122, 52121, { config: higher, warmupMs: 100 });
+
+    const firstConnected = waitForEvent<{ directory: { close(): void } }>(dialer, 'directoryConnected');
+    await acceptor.start();
+    await dialer.start();
+    const { directory: firstDirectory } = await firstConnected;
+
+    const peerLeftPromise = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
+    const secondConnectedPromise = waitForEvent<{ peer: { deviceId: DeviceId } }>(dialer, 'directoryConnected');
+
+    const droppedAt = Date.now();
+    firstDirectory.close(); // simulate the connection just dropping, not a graceful Discovery exit
+
+    const left = await peerLeftPromise;
+    expect(left.deviceId.equals(higher.deviceId)).toBe(true);
+
+    const second = await secondConnectedPromise;
+    const elapsed = Date.now() - droppedAt;
+
+    expect(second.peer.deviceId.equals(higher.deviceId)).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(90); // the ordinary warmupMs grace period, not some faster internal retry path
+  });
+
+  it('does not double-emit peerLeft if a forgotten peer\'s own connection close arrives afterward', async () => {
+    // forgetPeer (see src/peer.ts) removes a peer's DirectoryConnection
+    // from bookkeeping before closing it, specifically so that connection's
+    // own belated 'close' event — closing is graceful, not instant — finds
+    // nothing left to forget and doesn't emit a second peerLeft.
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    const dialer = makePeer(52131, 52132, { config: lower });
+    const acceptor = makePeer(52132, 52131, { config: higher });
+
+    const directoryAnnounced = waitForMatchingEvent<{ serviceName: string }>(
+      dialer,
+      'serviceAvailable',
+      (s) => s.serviceName === 'Directory',
+    );
+    await acceptor.start();
+    await dialer.start();
+    await directoryAnnounced;
+
+    const peerLeftEvents: unknown[] = [];
+    dialer.on('peerLeft', () => peerLeftEvents.push(undefined));
+
+    await acceptor.discovery.close(); // sends DISCOVERER_EXIT_ — forgetPeer runs immediately
+
+    // Long enough for the dialer's own now-closing connection to have
+    // fired its belated 'close' too, if it was going to double-count.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(peerLeftEvents.length).toBe(1);
+  });
+
+  it('closes a dial that succeeds after its peer has already been forgotten', async () => {
+    // A genuine exit can arrive while a separate dial attempt for the same
+    // peer is still in flight — dialTimeoutMs bounds how long that takes,
+    // but doesn't cancel it. If it then succeeds anyway, there's nothing
+    // to do with a connection to a peer we no longer believe is there.
+    const acceptedSockets: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      acceptedSockets.push(socket);
+      socket.on('error', () => undefined);
+    });
+    const port = await new Promise<number>((resolve) => {
       server.listen(0, () => {
         const address = server.address();
-        const port = typeof address === 'object' && address ? address.port : 0;
-        server.close(() => resolve(port));
+        resolve(typeof address === 'object' && address ? address.port : 0);
       });
     });
 
+    // Delays the real connect by 80ms so the test can land an exit frame
+    // while it's still in flight, then let it succeed shortly after.
+    const realConnect = net.Socket.prototype.connect;
+    vi.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (this: net.Socket, ...args: unknown[]) {
+      setTimeout(() => {
+        (realConnect as (...a: unknown[]) => net.Socket).apply(this, args);
+      }, 80);
+      return this;
+    } as unknown as net.Socket['connect']);
+
     const fakePeerId = DeviceId.random();
-    const dialer = makePeer(52091, 52092, {
+    const dialer = makePeer(52141, 52142, {
       config: testConfig('dialer'),
       shouldDialPeer: () => true,
       warmupMs: 10,
-      retryBaseDelayMs: 50,
-      retryMaxDelayMs: 50,
     });
 
-    const dialErrors: unknown[] = [];
-    dialer.on('dialError', () => dialErrors.push(undefined));
+    const directoryConnectedEvents: unknown[] = [];
+    dialer.on('directoryConnected', () => directoryConnectedEvents.push(undefined));
 
     await dialer.start();
 
@@ -347,126 +430,33 @@ describe('Peer', () => {
       connectionType: ConnectionType.Announce,
       softwareName: 'test',
       softwareVersion: '0.0.0',
-      servicePort: deadPort,
+      servicePort: port,
     });
-    raw.send(announce, 52091, '127.0.0.1');
+    raw.send(announce, 52141, '127.0.0.1');
 
-    // Let the first attempt fail and a redial get scheduled (50ms out).
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(dialErrors.length).toBeGreaterThanOrEqual(1);
-
-    const peerLeftPromise = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
+    // warmupMs (10) has elapsed and the connect is now in flight (delayed
+    // 80ms by the stub above) — send the exit before it resolves.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const peerLeftPromise = waitForEvent<unknown>(dialer, 'peerLeft');
     const exit = encodeDiscoveryFrame({
       deviceId: fakePeerId,
       deviceName: 'ghost',
       connectionType: ConnectionType.Disconnect,
       softwareName: 'test',
       softwareVersion: '0.0.0',
-      servicePort: deadPort,
+      servicePort: port,
     });
-    raw.send(exit, 52091, '127.0.0.1');
+    raw.send(exit, 52141, '127.0.0.1');
     await peerLeftPromise;
 
-    const countAtExit = dialErrors.length;
-    // Long enough that the cancelled redial would have fired (and failed
-    // again) by now if it hadn't actually been cancelled.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(dialErrors.length).toBe(countAtExit);
-
-    await new Promise<void>((resolve) => raw.close(() => resolve()));
-  });
-
-  it('redials immediately with fresh info when an already-known peer re-announces while a retry is pending', async () => {
-    // Confirmed against real hardware
-    // (statemap-late_rejoining_peer-working_eventually.pcapng): a peer that
-    // rejoins with a new port shouldn't have to wait out the rest of a
-    // backoff scheduled against its old, now-dead port — Discovery already
-    // told us the fresh one by the time that backoff would otherwise
-    // elapse.
-    const deadPort = await new Promise<number>((resolve) => {
-      const server = net.createServer();
-      server.listen(0, () => {
-        const address = server.address();
-        const port = typeof address === 'object' && address ? address.port : 0;
-        server.close(() => resolve(port));
-      });
-    });
-
-    // A real listener this time, so a redial against it can actually
-    // succeed — DirectoryConnection.connect() resolves at the TCP
-    // handshake (see its own doc comment), so no protocol reply is needed
-    // for this. Tracks accepted sockets so cleanup can destroy them
-    // directly: net.Server#close()'s callback otherwise waits for every
-    // accepted connection to end on its own, which the dialer's side of
-    // this one won't do until `peer.stop()` runs in `afterEach` — after
-    // this test body has already returned.
-    const acceptedSockets: net.Socket[] = [];
-    const freshServer = net.createServer((socket) => {
-      acceptedSockets.push(socket);
-      socket.on('error', () => undefined);
-    });
-    const freshPort = await new Promise<number>((resolve) => {
-      freshServer.listen(0, () => {
-        const address = freshServer.address();
-        resolve(typeof address === 'object' && address ? address.port : 0);
-      });
-    });
-
-    const fakePeerId = DeviceId.random();
-    const dialer = makePeer(52101, 52102, {
-      config: testConfig('dialer'),
-      shouldDialPeer: () => true,
-      warmupMs: 10,
-      retryBaseDelayMs: 2000,
-      retryMaxDelayMs: 2000,
-    });
-
-    const dialErrors: unknown[] = [];
-    dialer.on('dialError', () => dialErrors.push(undefined));
-
-    await dialer.start();
-
-    const raw = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-    const deadAnnounce = encodeDiscoveryFrame({
-      deviceId: fakePeerId,
-      deviceName: 'ghost',
-      connectionType: ConnectionType.Announce,
-      softwareName: 'test',
-      softwareVersion: '0.0.0',
-      servicePort: deadPort,
-    });
-    raw.send(deadAnnounce, 52101, '127.0.0.1');
-
-    // Let the first attempt fail and a (2s) redial get scheduled.
+    // Long enough for the delayed connect to have actually resolved by now.
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(dialErrors.length).toBeGreaterThanOrEqual(1);
-    const errorsBeforeReannounce = dialErrors.length;
-
-    const directoryConnectedPromise = waitForEvent<{ peer: { servicePort: number } }>(dialer, 'directoryConnected');
-    const freshAnnounce = encodeDiscoveryFrame({
-      deviceId: fakePeerId,
-      deviceName: 'ghost',
-      connectionType: ConnectionType.Announce,
-      softwareName: 'test',
-      softwareVersion: '0.0.0',
-      servicePort: freshPort,
-    });
-    const reannouncedAt = Date.now();
-    raw.send(freshAnnounce, 52101, '127.0.0.1');
-
-    const connected = await directoryConnectedPromise;
-    const elapsed = Date.now() - reannouncedAt;
-
-    expect(connected.peer.servicePort).toBe(freshPort);
-    // Would take ~2000ms — the scheduled retry's backoff — without the
-    // immediate-redial fix.
-    expect(elapsed).toBeLessThan(500);
-    // No extra failed attempt against the dead port snuck in between.
-    expect(dialErrors.length).toBe(errorsBeforeReannounce);
+    expect(directoryConnectedEvents.length).toBe(0);
+    expect(dialer.directoryConnections.length).toBe(0);
 
     await new Promise<void>((resolve) => raw.close(() => resolve()));
     for (const socket of acceptedSockets) socket.destroy();
-    await new Promise<void>((resolve) => freshServer.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
   it('applies the same warmupMs delay to a peer discovered well after start() has already resolved', async () => {

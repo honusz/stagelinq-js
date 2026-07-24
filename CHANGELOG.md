@@ -23,10 +23,6 @@ below), so version bumps are more descriptive than contractual for now.
   letting example scripts request a `'high'`/`'low'`/`'mid'` id when
   generating a fresh one. Every example's `main()` now documents both this
   and how to set `STAGELINQ_DEVICE_ID` directly to use a specific id.
-- `Peer` now redials a peer's Directory connection (doubling backoff,
-  `retryBaseDelayMs`/`retryMaxDelayMs`) if it fails or drops, for as long
-  as that peer is still known via Discovery, instead of giving up after
-  one attempt. See `docs/PROTOCOL.md`.
 - `FrameConnection.connect()`/`DirectoryConnection.connect()` accept an
   optional connect-phase timeout, exposed on `Peer` as `dialTimeoutMs`
   (default 5000ms). Bounds only the TCP connect race itself — never a
@@ -50,28 +46,29 @@ below), so version bumps are more descriptive than contractual for now.
 - `Peer` no longer dials a late-joining peer the instant it's discovered —
   `warmupMs` now applies individually to every discovered peer, not just
   the batch seen during `start()`'s original startup window. Confirmed
-  against real hardware this helps but isn't sufficient by itself (see the
-  retry entry above and `docs/PROTOCOL.md`): a peer's Directory service can
-  take a variable, not-reliably-bounded amount of time to settle in after
-  joining the network.
+  against real hardware this helps but isn't sufficient by itself (see
+  `docs/PROTOCOL.md`): a peer's Directory service can take a variable,
+  not-reliably-bounded amount of time to settle in after joining the
+  network.
 - `Peer.directoryConnections` no longer retains a stale entry after a
   connection fails, drops, or its peer announces it's leaving — previously
   nothing ever removed a `DirectoryConnection` from that list once added.
 - `examples/shared.ts`'s `onServiceAvailableOnce` now dedupes per
   `DirectoryConnection` instead of per peer device id. A peer that silently
-  drops and reconnects (picked up by `Peer`'s dial retry) without ever
-  sending `DISCOVERER_EXIT_` never fired `peerLeft`, so the old guard —
-  cleared only by `peerLeft` — swallowed its fresh service announcement
-  forever. Confirmed against real hardware
+  drops and reconnects without ever sending `DISCOVERER_EXIT_` never fired
+  `peerLeft`, so the old guard — cleared only by `peerLeft` — swallowed its
+  fresh service announcement forever. Confirmed against real hardware
   (statemap-late_rejoining_peer-not_working.pcapng).
-- `Peer`'s redial of a dropped/failed Directory connection no longer keeps
-  hammering a stale port after a peer rejoins with a new one. Previously
-  `scheduleRedial` closed over a `knownPeers` snapshot taken when the retry
-  was scheduled rather than when it fired, and a re-announcement of an
-  already-known peer didn't interrupt a pending retry — together these
-  could stretch recovery out to a minute or more even though Discovery
-  already had the peer's fresh port the whole time. Confirmed against real
-  hardware (statemap-late_rejoining_peer-working_eventually.pcapng); see
+- A dropped or failed dial is now treated exactly like the peer leaving
+  (unregistered, forgotten, `peerLeft` emitted) instead of retried directly
+  by `Peer` itself — reconnection is just the ordinary new-peer pipeline,
+  driven by whatever the peer's own next Discovery announcement says,
+  which is inherently always current. Confirmed against real hardware
+  across several captures that a dedicated retry mechanism trying to keep
+  its own view of a peer's address/port in sync with Discovery's was
+  fundamentally racing itself, in one case leaving a single stale-info
+  retry hanging for over a minute
+  (statemap-late_rejoining_peer-working_-still_slow.pcapng). See
   `docs/PROTOCOL.md`.
 
 ## [0.1.0] - 2026-07-22

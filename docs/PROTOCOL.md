@@ -48,79 +48,64 @@ Reading: a peer's Directory service can take a variable, not-reliably-bounded
 amount of time to settle in after joining the network, plausibly however
 long its own boot/warmup sequence takes — not something a fixed delay
 before dialing can guarantee past, however long that delay is set to.
-`Peer` (see `src/peer.ts`) still applies `warmupMs` before the *first*
-dial attempt (it doesn't hurt, and covers the mutual-visibility case
-cheaply), but the actual fix is retrying: `Peer` redials with doubling
-backoff (`retryBaseDelayMs`/`retryMaxDelayMs`) for as long as the peer is
-still known via Discovery, rather than treating one reset attempt as
-final. This mirrors observed real ecosystem behavior — the mixer dialing
-Resolume in `docs/DEVICEID_FINDINGS.md` retries at roughly-doubling
-backoff too, rather than giving up after the first try.
+`Peer` (see `src/peer.ts`) still applies `warmupMs` before dialing (it
+doesn't hurt, and covers the mutual-visibility case cheaply), but that
+alone doesn't guarantee a dial succeeds.
 
-A related case, confirmed in a third capture
-(`statemap-late_rejoining_peer-not_working.pcapng`): a peer that was already
-connected can drop and rejoin — silently, with no `DISCOVERER_EXIT_` sent
-first — and get redialed successfully once `Peer`'s retry picks up its
-fresh Discovery re-announcement. The reconnect itself worked; what didn't
-was the application layer noticing the peer's fresh `ServiceAnnouncement` on
-the new connection, because `examples/shared.ts`'s `onServiceAvailableOnce`
-used to dedupe by device id for the peer's entire lifetime, clearing that
-guard only on `peerLeft` — which, since no `DISCOVERER_EXIT_` was ever sent,
-never fired. It now dedupes per `DirectoryConnection` instance instead, so a
-new connection is always treated as fresh regardless of whether `peerLeft`
-ever fires.
+## A failed or dropped dial isn't retried directly — it's treated as the peer leaving
 
-A fourth capture (`statemap-late_rejoining_peer-working_eventually.pcapng`)
-caught the redial itself being slow, even though it eventually succeeded.
-The peer dropped cleanly (FIN on both its Directory and StateMap sockets),
-and `Peer` scheduled a redial roughly a second later — but against the
-*old* Directory port, because `scheduleRedial` closed over a `knownPeers`
-snapshot taken when the retry was scheduled rather than when it actually
-fired. That redial hung on the dead port for 35 real seconds (the OS's own
-SYN retransmissions, doubling roughly 1s→2s→4s→8s→16s, before finally
-getting an RST), then a second redial against the same stale port failed
-immediately, and only the *third* attempt — by which point a fresh
-Discovery announcement had finally arrived — succeeded, on a completely
-different port. Total recovery time: about 70 seconds, almost all of it
-spent retrying a port the peer wasn't listening on anymore, despite fresh
-information about its real port already being available via Discovery.
+Three further captures
+(`statemap-late_rejoining_peer-not_working.pcapng`,
+`statemap-late_rejoining_peer-working_eventually.pcapng`,
+`statemap-late_rejoining_peer-working_-still_slow.pcapng`) worked through
+what recovering from a failed/dropped dial should actually look like. The
+first design tried here was a dedicated retry loop: `Peer` itself redialing
+with doubling backoff for as long as a peer stayed known via Discovery,
+mirroring the mixer-to-Resolume retry pattern in `docs/DEVICEID_FINDINGS.md`.
+That approach chased a series of real bugs — a retry closing over stale
+`knownPeers` info from schedule time instead of fire time, and (worse) a
+single in-flight dial attempt against an already-stale port having no way
+to be cancelled once a fresh re-announcement arrived, in one case hanging
+for 67 seconds on the OS's own TCP connect timeout before finally giving up.
+Each fix narrowed the gap, but the underlying shape of the problem was the
+same every time: a separate retry mechanism, maintaining its own idea of
+which peer/port to try next, will always be racing against Discovery's own
+(already-current) view of the network.
 
-Fixed two ways: `scheduleRedial`'s timer now re-reads `knownPeers` at fire
-time instead of schedule time, so a retry always dials whatever's freshest
-by the time it actually runs; and `handleDiscoveredPeer` now cancels a
-pending retry and redials immediately the moment an already-known peer
-re-announces itself, rather than waiting out the rest of that retry's
-backoff. Not fully solved by either: if a redial is already *in flight*
-(mid-connect, not just scheduled) when a fresh re-announcement arrives,
-there's currently no way to cancel that specific attempt — it still has to
-fail on its own first, same as before, just with correct info waiting for
-whatever attempt comes after it.
+The simpler fix: don't maintain a separate mechanism at all. A dialed
+connection that fails or drops is treated exactly like the peer sending a
+graceful `DISCOVERER_EXIT_` — unregistered from `registry`, forgotten from
+`knownPeers`, `peerLeft` emitted (see `forgetPeer` in `src/peer.ts`). The
+only thing that ever dials it again is the peer's own next Discovery
+announcement, handled by the *ordinary* new-peer pipeline (the usual
+`warmupMs` grace period, then `shouldDialPeer`) — not a special "redial"
+code path. Real devices keep broadcasting Discovery roughly once a second
+regardless of any TCP connection state, so this isn't a slower path in
+practice: it's the same information a dedicated retry loop would have had
+to poll for anyway, arriving on its own.
 
-That remaining gap turned out to matter more than expected. A fifth
-capture (`statemap-late_rejoining_peer-working_-still_slow.pcapng`) showed
-the same rejoin scenario still taking about 75 seconds to recover, even
-with both fixes above in place: the very first redial after the peer
-dropped had already gone out (against its old port, the only info
-available at that moment) by the time a fresh re-announcement arrived, so
-there was nothing left to cancel — that one in-flight attempt just hung.
-The OS retransmitted its SYN with doubling backoff (1s→1s→1s→1s→1s→2s→4s→
-8s→16s→32s, 11 attempts) for 67 seconds before finally giving up with
-`ETIMEDOUT`. The very next redial after that succeeded in under nine
-seconds, on a completely different port — confirming the earlier fixes
-work exactly as intended once a dial attempt actually gets a chance to
-run; the OS's own connect timeout, not anything in this library's retry
-logic, was what made this one still slow.
+This also fixes two things the retry loop never addressed. First, a peer
+that vanishes for good without ever sending `DISCOVERER_EXIT_` (unplugged,
+not shut down) no longer stays in `knownPeers` being retried forever at the
+backoff ceiling — it's simply forgotten, exactly as if it had left properly.
+Second, `registry` no longer shows a dropped peer's stale (and possibly now
+wrong) service list for the entire gap until a new connection's first
+message happens to clear it — the moment a connection drops, `registry`
+immediately and correctly reflects that we don't currently know this peer's
+services.
 
-Fixed by giving a dial attempt its own timeout — `Peer`'s `dialTimeoutMs`
-(default 5000ms), threaded down through `DirectoryConnection.connect` to
-`FrameConnection.connect`'s new `connectTimeoutMs` parameter. It only
-bounds the connect race itself (cleared the instant the handshake
-completes), never becoming a general idle-connection timeout — Directory
+One thing a retry loop's own connect-attempt-level timeout is still worth
+keeping regardless of any of the above: `dialTimeoutMs` (default 5000ms,
+`Peer` → `DirectoryConnection.connect` → `FrameConnection.connect`'s
+`connectTimeoutMs`) bounds how long a single dial's TCP connect is allowed
+to hang before it's treated as a failure. Without it, a dial against a port
+nothing is listening on anymore doesn't necessarily get refused or reset —
+it can just hang, with the OS's own TCP connect timeout (confirmed above
+taking upwards of a minute) the only thing eventually giving up on it. It
+only bounds the connect race itself, cleared the instant the handshake
+completes — never a general idle-connection timeout, since Directory
 connections are meant to stay open indefinitely (see "There is no
-request/response pair" below). A dial against a dead port now fails fast
-enough that the retry logic gets a chance to act on fresh information
-within a few seconds, instead of however long the OS's own TCP retry
-schedule happens to take.
+request/response pair" below).
 
 ## There is no request/response pair — just one self-announcement frame
 
