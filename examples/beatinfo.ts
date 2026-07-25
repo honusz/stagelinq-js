@@ -18,8 +18,8 @@
  */
 import { Peer } from '../src/peer.js';
 import { BeatInfoConnection, BeatInfoServer } from '../src/services/beatinfo/index.js';
-import { loadConfig } from './config.js';
-import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { loadConfig, loadIgnoredSoftware } from './config.js';
+import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
 
 /**
  * Asks for beats and logs whatever comes back — the same treatment for a
@@ -57,7 +57,9 @@ async function main(): Promise<void> {
   // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
   // process.env) to use one specific id outright.
   const config = loadConfig();
-  const peer = new Peer({ config, shouldDialPeer });
+  const ignoredSoftware = loadIgnoredSoftware();
+  logIgnoredSoftware(ignoredSoftware);
+  const peer = new Peer({ config, ignoredSoftware });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const beatInfoServer = new BeatInfoServer(peer.config.deviceId, peer.registry);

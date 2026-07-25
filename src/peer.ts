@@ -89,9 +89,29 @@ export interface PeerOptions {
    * or a peer that dials out to everyone regardless of the convention.
    * Peers we don't dial are still reachable the normal way: whatever
    * `Server`s are registered via `addServer`/`directoryServer` still accept
-   * their inbound connections exactly as before.
+   * their inbound connections exactly as before. Note `ignoredSoftware`
+   * (below) is checked first and takes priority — an ignored peer's
+   * `softwareName` means this is never even called for it.
    */
   shouldDialPeer?: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
+  /**
+   * Software names (`DiscoveryPeer.softwareName`, e.g. `'OfflineAnalyzer'`)
+   * to refuse to engage with at all, symmetrically — unlike `shouldDialPeer`
+   * (which only ever gates *dialing out*, and is purely about dial-order
+   * routing, not trust), a peer on this list is skipped on both sides:
+   * never dialed (regardless of what `shouldDialPeer` would otherwise say),
+   * and any Directory connection it opens to us instead gets closed once
+   * we've identified it as one of these. Fires `peerIgnored` either way.
+   * Defaults to an empty set (nothing ignored).
+   *
+   * The accept-side check can only run once we already know the peer via
+   * Discovery (`getKnownPeer`) — a peer that dials in before we've ever
+   * seen its Discovery announcement is let through unchecked rather than
+   * held back, a small acknowledged race (see the backlog: not replying to
+   * an accepted connection until the peer is Discovery-known would close
+   * this properly).
+   */
+  ignoredSoftware?: ReadonlySet<string>;
   /**
    * Passed through to the internal `Discovery` instance, minus the fields
    * `Peer` fills in itself (`deviceId`/`deviceName`/`softwareName`/
@@ -138,6 +158,16 @@ interface PeerEvents extends EventMap {
    * comment) — `Peer` doesn't retry this itself.
    */
   dialError: [{ peer: DiscoveryPeer; error: Error }];
+  /**
+   * We refused to engage with a peer on account of `PeerOptions.ignoredSoftware`
+   * matching its `softwareName` — `'dial'` means we skipped dialing it
+   * (still followed by a `peerFound` with `willDial: false`, same as any
+   * other reason we didn't dial); `'accept'` means it opened a Directory
+   * connection to us and we closed it once identified. See
+   * `ignoredSoftware`'s doc comment for the accept-side race this can't
+   * currently close.
+   */
+  peerIgnored: [{ peer: DiscoveryPeer; reason: 'dial' | 'accept' }];
   /** Infrastructure-level errors not attributable to a specific peer (Discovery's socket, a registered server, ...). */
   error: [Error];
 }
@@ -158,8 +188,9 @@ interface PeerEvents extends EventMap {
  * ever advertises us (getting this order wrong means a peer that dials us
  * the instant it hears our announcement could see an empty service list),
  * the discovered-peer warmup/dedup/exit bookkeeping, the dial-vs-accept
- * decision per peer (`shouldDialPeer`), and keeping each dialed peer's
- * Directory connection open for its `serviceAvailable` events to keep
+ * decision per peer (`shouldDialPeer`), the `ignoredSoftware` list applied
+ * symmetrically on both the dial and accept sides, and keeping each dialed
+ * peer's Directory connection open for its `serviceAvailable` events to keep
  * arriving. Deliberately does NOT own retrying a connection that failed or
  * dropped: that's treated exactly like the peer leaving (see `peerLeft`'s
  * doc comment and `docs/PROTOCOL.md`) rather than a separate mechanism —
@@ -178,6 +209,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   private readonly warmupMs: number;
   private readonly dialTimeoutMs: number;
   private readonly shouldDialPeer: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
+  private readonly ignoredSoftware: ReadonlySet<string>;
   private readonly discoveryOptions: PeerOptions['discoveryOptions'];
   private readonly extraServers: PeerServiceServer[] = [];
   private readonly directoryConnectionsList = new Map<string, DirectoryConnection>();
@@ -195,6 +227,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.warmupMs = options.warmupMs ?? 2000;
     this.dialTimeoutMs = options.dialTimeoutMs ?? 5000;
     this.shouldDialPeer = options.shouldDialPeer ?? defaultShouldDialPeer;
+    this.ignoredSoftware = options.ignoredSoftware ?? new Set();
     this.discoveryOptions = options.discoveryOptions;
     this.directoryServer = new DirectoryServer(this.config.deviceId, this.registry);
   }
@@ -256,6 +289,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.started = true;
 
     this.directoryServer.on('error', (error) => this.emit('error', error));
+    this.directoryServer.on('connection', (directory) => this.handleAcceptedDirectory(directory));
     const directoryPort = await this.directoryServer.listen(0);
 
     for (const server of this.extraServers) {
@@ -374,9 +408,39 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   }
 
   private handleWarmedPeer(peer: DiscoveryPeer): void {
+    if (this.ignoredSoftware.has(peer.softwareName)) {
+      this.emit('peerFound', { peer, willDial: false });
+      this.emit('peerIgnored', { peer, reason: 'dial' });
+      return;
+    }
     const willDial = this.shouldDialPeer(peer, this.config.deviceId);
     this.emit('peerFound', { peer, willDial });
     if (willDial) void this.dialPeer(peer);
+  }
+
+  /**
+   * Identifies an accepted Directory connection's peer (via whichever of
+   * `service`/`request` reveals its deviceId first — either can be first
+   * depending on which side speaks first, see `DirectoryConnection`'s class
+   * doc) and closes it if that peer's `softwareName` is on `ignoredSoftware`.
+   * A peer we haven't seen via Discovery yet (`getKnownPeer` returns
+   * `undefined`) is let through unchecked rather than held back — see
+   * `ignoredSoftware`'s doc comment on `PeerOptions` for that race.
+   */
+  private handleAcceptedDirectory(directory: DirectoryConnection): void {
+    let identified = false;
+    const identify = (deviceId: DeviceId): void => {
+      if (identified) return;
+      identified = true;
+      const knownPeer = this.getKnownPeer(deviceId);
+      if (!knownPeer) return;
+      if (this.ignoredSoftware.has(knownPeer.softwareName)) {
+        this.emit('peerIgnored', { peer: knownPeer, reason: 'accept' });
+        directory.close();
+      }
+    };
+    directory.on('service', (service) => identify(service.deviceId));
+    directory.on('request', (deviceId) => identify(deviceId));
   }
 
   /**

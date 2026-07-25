@@ -122,6 +122,65 @@ describe('Peer', () => {
     expect(directoryConnected).toBe(false);
   });
 
+  it('never dials a peer on ignoredSoftware, even if shouldDialPeer/the DeviceId convention would otherwise', async () => {
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    // lower would normally dial higher per the convention — ignoredSoftware should override that.
+    const dialer = makePeer(52151, 52152, { config: lower, ignoredSoftware: new Set([higher.softwareName]) });
+    const acceptor = makePeer(52152, 52151, { config: higher });
+
+    const dialerFound = waitForEvent<{ willDial: boolean }>(dialer, 'peerFound');
+    const dialerIgnored = waitForEvent<{ peer: { deviceId: DeviceId }; reason: string }>(dialer, 'peerIgnored');
+    let directoryConnected = false;
+    dialer.on('directoryConnected', () => {
+      directoryConnected = true;
+    });
+
+    await acceptor.start();
+    await dialer.start();
+
+    const [found, ignored] = await Promise.all([dialerFound, dialerIgnored]);
+    expect(found.willDial).toBe(false);
+    expect(ignored.reason).toBe('dial');
+    expect(ignored.peer.deviceId.equals(higher.deviceId)).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(directoryConnected).toBe(false);
+  });
+
+  it('closes an accepted Directory connection once its peer is identified as ignoredSoftware', async () => {
+    const a = testConfig('a');
+    const b = testConfig('b');
+    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
+
+    const dialer = makePeer(52161, 52162, { config: lower });
+    // higher accepts lower's dial (per the convention) but ignores its
+    // software. A long warmupMs here keeps the acceptor's *own* dial-side
+    // ignoredSoftware check (handleWarmedPeer) from also firing during this
+    // test — knownPeers is populated immediately on Discovery regardless of
+    // warmupMs, so the accept-side check still runs and can be observed in
+    // isolation, rather than racing the dial-side one for the same peer.
+    const acceptor = makePeer(52162, 52161, {
+      config: higher,
+      warmupMs: 10_000,
+      ignoredSoftware: new Set([lower.softwareName]),
+    });
+
+    const acceptorIgnored = waitForEvent<{ peer: { deviceId: DeviceId }; reason: string }>(acceptor, 'peerIgnored');
+    const acceptedConnection = waitForEvent<{ on(event: 'close', listener: () => void): unknown }>(acceptor.directoryServer, 'connection');
+
+    await acceptor.start();
+    await dialer.start();
+
+    const [ignored, connection] = await Promise.all([acceptorIgnored, acceptedConnection]);
+    expect(ignored.reason).toBe('accept');
+    expect(ignored.peer.deviceId.equals(lower.deviceId)).toBe(true);
+
+    await waitForEvent<void>(connection, 'close');
+  });
+
   it('fires peerLeft and removes the peer from the registry once it announces it is leaving', async () => {
     const a = testConfig('a');
     const b = testConfig('b');

@@ -23,8 +23,8 @@
  */
 import { Peer } from '../src/peer.js';
 import { SyncingConnection, SyncingServer } from '../src/services/syncing/index.js';
-import { loadConfig } from './config.js';
-import { describeConnection, logFoundPeer, onServiceAvailableOnce, shouldDialPeer } from './shared.js';
+import { loadConfig, loadIgnoredSoftware } from './config.js';
+import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
 
 /**
  * Logs everything that happens on a Syncing connection — the same
@@ -62,7 +62,9 @@ async function main(): Promise<void> {
   // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
   // process.env) to use one specific id outright.
   const config = loadConfig();
-  const peer = new Peer({ config, shouldDialPeer });
+  const ignoredSoftware = loadIgnoredSoftware();
+  logIgnoredSoftware(ignoredSoftware);
+  const peer = new Peer({ config, ignoredSoftware });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const syncingServer = new SyncingServer(peer.config.deviceId, peer.registry);

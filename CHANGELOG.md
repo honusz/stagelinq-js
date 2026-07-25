@@ -5,6 +5,34 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't yet follow strict semver guarantees (see the alpha note
 below), so version bumps are more descriptive than contractual for now.
 
+## [Unreleased]
+
+### Added
+
+- `Peer` gains `PeerOptions.ignoredSoftware`, a set of `softwareName` values
+  (e.g. `'OfflineAnalyzer'`) to refuse to engage with symmetrically — never
+  dialed, regardless of `shouldDialPeer`, and any Directory connection an
+  ignored peer opens to us is closed once identified. Fires a new
+  `peerIgnored` event (`reason: 'dial' | 'accept'`) either way. Replaces the
+  hardcoded, example-only `KNOWN_NON_DIRECTORY_SOFTWARE` list that used to
+  live in `examples/shared.ts` and only ever gated dialing out.
+- `examples/config.ts`'s new `loadIgnoredSoftware()` parses
+  `STAGELINQ_IGNORE_PEER_SOFTWARE` (comma-separated) into the set every
+  example now passes as `ignoredSoftware`; `examples/shared.ts`'s
+  `logIgnoredSoftware()` prints a one-line startup reminder of it.
+  `examples/directory.ts` additionally logs each live `peerIgnored` event,
+  since demonstrating Directory mechanics is that script's purpose.
+
+### Known gaps
+
+- The accept-side half of `ignoredSoftware` can only check a peer once we
+  already know it via Discovery — one that dials in before we've seen its
+  Discovery announcement is let through unchecked rather than held back.
+  Properly closing this means not replying to an accepted Directory
+  connection at all until the peer is Discovery-known, which is a real
+  change to `DirectoryConnection`'s protocol behavior, not just `Peer`
+  orchestration — tracked separately.
+
 ## [0.2.0] - 2026-07-24
 
 ### Added

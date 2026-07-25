@@ -19,8 +19,8 @@
 import { DeviceId } from '../src/core/index.js';
 import { Peer } from '../src/peer.js';
 import type { DirectoryConnection } from '../src/services/directory/index.js';
-import { loadConfig } from './config.js';
-import { describePeer, logFoundPeer, shouldDialPeer } from './shared.js';
+import { loadConfig, loadIgnoredSoftware } from './config.js';
+import { describePeer, logFoundPeer, logIgnoredSoftware } from './shared.js';
 
 /** Same logging for a Directory connection regardless of whether it was dialed or accepted — which side opened the TCP connection doesn't change what we do with it. */
 function watchDirectory(directory: DirectoryConnection, label: string): void {
@@ -64,13 +64,23 @@ async function main(): Promise<void> {
   // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
   // process.env) to use one specific id outright.
   const config = loadConfig();
-  const peer = new Peer({ config, shouldDialPeer });
+  const ignoredSoftware = loadIgnoredSoftware();
+  logIgnoredSoftware(ignoredSoftware);
+  const peer = new Peer({ config, ignoredSoftware });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
   peer.on('directoryConnected', ({ peer: discovered, directory }) => watchDirectory(directory, discovered.deviceName));
   peer.on('dialError', ({ peer: discovered, error }) => {
     console.error(`  Directory connection to ${discovered.deviceName} failed:`, error.message);
+  });
+  // Unlike the other examples, which just print logIgnoredSoftware's static
+  // startup reminder, this script exists to show Directory mechanics in
+  // detail — so it also logs each live rejection as it happens, on top of
+  // that reminder.
+  peer.on('peerIgnored', ({ peer: discovered, reason }) => {
+    const action = reason === 'dial' ? 'skipped dialing' : 'closed its accepted connection';
+    console.log(`  Ignoring ${discovered.deviceName} (${discovered.softwareName}) — ${action} (see ignoredSoftware).`);
   });
   peer.on('peerLeft', (discovered) => {
     console.log(`\n${discovered.deviceName} (${discovered.deviceId.toUuid()}) left the network, forgetting its services.`);

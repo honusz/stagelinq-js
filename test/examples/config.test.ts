@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../../examples/config.js';
+import { loadConfig, loadIgnoredSoftware } from '../../examples/config.js';
 import { DeviceId } from '../../src/core/device-id.js';
 
 const ENV_VARS = [
@@ -10,6 +10,7 @@ const ENV_VARS = [
   'STAGELINQ_DEVICE_NAME',
   'STAGELINQ_SOFTWARE_NAME',
   'STAGELINQ_SOFTWARE_VERSION',
+  'STAGELINQ_IGNORE_PEER_SOFTWARE',
 ] as const;
 
 let dir: string;
@@ -126,5 +127,49 @@ describe('loadConfig', () => {
       const config = loadConfig({ envPath, deviceIdTier: 'high' });
       expect(config.deviceId.equals(explicitId)).toBe(true);
     });
+  });
+});
+
+describe('loadIgnoredSoftware', () => {
+  it('returns an empty set when unset anywhere', () => {
+    expect(loadIgnoredSoftware({ envPath })).toEqual(new Set());
+  });
+
+  it('returns an empty set when set to an empty string', () => {
+    expect(loadIgnoredSoftware({ override: '' })).toEqual(new Set());
+  });
+
+  it('parses a single software name', () => {
+    expect(loadIgnoredSoftware({ override: 'OfflineAnalyzer' })).toEqual(new Set(['OfflineAnalyzer']));
+  });
+
+  it('parses multiple comma-separated software names, trimming whitespace around each', () => {
+    expect(loadIgnoredSoftware({ override: 'OfflineAnalyzer, JM08 ,  JP13' })).toEqual(new Set(['OfflineAnalyzer', 'JM08', 'JP13']));
+  });
+
+  it('drops empty entries from stray/trailing commas', () => {
+    expect(loadIgnoredSoftware({ override: 'OfflineAnalyzer,,JM08,' })).toEqual(new Set(['OfflineAnalyzer', 'JM08']));
+  });
+
+  it('reads from the .env file, same as loadConfig() does for its own keys', () => {
+    writeFileSync(envPath, 'STAGELINQ_IGNORE_PEER_SOFTWARE=OfflineAnalyzer,JM08\n');
+    expect(loadIgnoredSoftware({ envPath })).toEqual(new Set(['OfflineAnalyzer', 'JM08']));
+  });
+
+  it('lets a real process.env var override the .env file', () => {
+    writeFileSync(envPath, 'STAGELINQ_IGNORE_PEER_SOFTWARE=FromFile\n');
+    process.env.STAGELINQ_IGNORE_PEER_SOFTWARE = 'FromProcessEnv';
+    expect(loadIgnoredSoftware({ envPath })).toEqual(new Set(['FromProcessEnv']));
+  });
+
+  it('lets an explicit override win over process.env and the file', () => {
+    writeFileSync(envPath, 'STAGELINQ_IGNORE_PEER_SOFTWARE=FromFile\n');
+    process.env.STAGELINQ_IGNORE_PEER_SOFTWARE = 'FromProcessEnv';
+    expect(loadIgnoredSoftware({ envPath, override: 'FromOverride' })).toEqual(new Set(['FromOverride']));
+  });
+
+  it('does not persist anything or write to the .env file', () => {
+    loadIgnoredSoftware({ envPath, override: 'OfflineAnalyzer' });
+    expect(() => readFileSync(envPath, 'utf8')).toThrow();
   });
 });

@@ -2,15 +2,20 @@
 import type { DeviceId } from '../src/core/device-id.js';
 import type { DiscoveryPeer } from '../src/core/discovery.js';
 import type { DirectoryConnection } from '../src/services/directory/index.js';
-import { defaultShouldDialPeer, type Peer } from '../src/peer.js';
+import type { Peer } from '../src/peer.js';
 
-/** Software known to never run Directory — every example skips dialing these regardless of the DeviceId convention. */
-const KNOWN_NON_DIRECTORY_SOFTWARE = new Set(['OfflineAnalyzer', 'JM08']);
-
-/** The default dial policy, plus skipping known non-Directory peers — composes with `defaultShouldDialPeer` rather than reimplementing it. */
-export function shouldDialPeer(peer: DiscoveryPeer, ourDeviceId: DeviceId): boolean {
-  if (KNOWN_NON_DIRECTORY_SOFTWARE.has(peer.softwareName)) return false;
-  return defaultShouldDialPeer(peer, ourDeviceId);
+/**
+ * Prints a one-line startup reminder of `ignoredSoftware`, if non-empty —
+ * everything these scripts do with that list beyond configuring
+ * `Peer({ ignoredSoftware })` (see `examples/config.ts`'s `loadIgnoredSoftware`).
+ * `examples/directory.ts` additionally logs each live `peerIgnored` event as
+ * it happens, since demonstrating Directory mechanics is that script's whole
+ * point; every other example just needs this reminder that not all peers
+ * seen on the network are being engaged with.
+ */
+export function logIgnoredSoftware(ignoredSoftware: ReadonlySet<string>): void {
+  if (ignoredSoftware.size === 0) return;
+  console.log(`Blocking connections from: ${[...ignoredSoftware].join(', ')} (see STAGELINQ_IGNORE_PEER_SOFTWARE in examples/config.ts)`);
 }
 
 /**
@@ -98,9 +103,9 @@ export function logFoundPeer(peer: DiscoveryPeer, willDial: boolean): void {
   if (!willDial) {
     // Could be the DeviceId convention (expecting it to dial us instead —
     // its services are then only reachable via accepting that connection,
-    // never via this side; see DirectoryConnection's class doc) or a
-    // known non-Directory peer being skipped outright — shouldDialPeer
-    // doesn't report which, so this stays generic.
-    console.log('  (not dialing this peer — see shouldDialPeer)');
+    // never via this side; see DirectoryConnection's class doc) or a peer
+    // on ignoredSoftware being skipped outright — this log line doesn't
+    // distinguish which; listen for Peer's own peerIgnored event for that.
+    console.log('  (not dialing this peer — see shouldDialPeer/ignoredSoftware)');
   }
 }

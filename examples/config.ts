@@ -25,6 +25,8 @@ const ENV_KEYS = {
   softwareVersion: 'STAGELINQ_SOFTWARE_VERSION',
 } as const satisfies Record<string, string>;
 
+const IGNORE_SOFTWARE_ENV_KEY = 'STAGELINQ_IGNORE_PEER_SOFTWARE';
+
 type ConfigKey = keyof typeof ENV_KEYS;
 
 export interface LoadConfigOptions {
@@ -94,4 +96,34 @@ export function loadConfig(options: LoadConfigOptions = {}): StageLinqConfig {
     softwareName: resolve('softwareName') ?? 'stagelinq-js',
     softwareVersion: resolve('softwareVersion') ?? readOwnPackageVersion(),
   };
+}
+
+export interface LoadIgnoredSoftwareOptions {
+  /** Path to the .env file. Defaults to `.env` in the current working directory — the same file `loadConfig()` reads. */
+  envPath?: string;
+  /** Bypasses process.env and the .env file entirely — mainly for tests. */
+  override?: string;
+}
+
+/**
+ * Parses `STAGELINQ_IGNORE_PEER_SOFTWARE` (comma-separated `softwareName`
+ * values, e.g. `"OfflineAnalyzer,JM08"`) into a set for `Peer`'s
+ * `ignoredSoftware` option, in the same `override` → `process.env` → `.env`
+ * file priority order `loadConfig()` uses for everything it resolves.
+ * Unlike `loadConfig()`, there's nothing here to generate or persist across
+ * runs — this only ever reads, never writes.
+ */
+export function loadIgnoredSoftware(options: LoadIgnoredSoftwareOptions = {}): Set<string> {
+  const envPath = options.envPath ?? join(process.cwd(), '.env');
+  const fileContents = existsSync(envPath) ? readFileSync(envPath, 'utf8') : '';
+  const fileValues = parseEnvFile(fileContents);
+
+  const raw = options.override ?? process.env[IGNORE_SOFTWARE_ENV_KEY] ?? fileValues[IGNORE_SOFTWARE_ENV_KEY];
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((name) => name.trim())
+      .filter((name) => name.length > 0),
+  );
 }

@@ -55,8 +55,8 @@ import { basename } from 'node:path';
 import { Peer } from '../src/peer.js';
 import { buildSourcePath, createFileTransferPicker, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
-import { loadConfig } from './config.js';
-import { logFoundPeer, shouldDialPeer } from './shared.js';
+import { loadConfig, loadIgnoredSoftware } from './config.js';
+import { logFoundPeer, logIgnoredSoftware } from './shared.js';
 
 function requireTargetPath(): string {
   const value = scriptArgs()[0];
@@ -133,7 +133,9 @@ async function main(): Promise<void> {
   // STAGELINQ_DEVICE_ID=1c654db7-c250-46c9-8f40-d8f7a7ef0ec9 in .env (or
   // process.env) to use one specific id outright.
   const config = loadConfig();
-  const peer = new Peer({ config, shouldDialPeer });
+  const ignoredSoftware = loadIgnoredSoftware();
+  logIgnoredSoftware(ignoredSoftware);
+  const peer = new Peer({ config, ignoredSoftware });
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
   console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 
