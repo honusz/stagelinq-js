@@ -19,7 +19,7 @@
 import { Peer } from '../src/peer.js';
 import { BeatInfoConnection, BeatInfoServer } from '../src/services/beatinfo/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
+import { closeIgnoredAcceptedConnections, describeConnection, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer, onServiceAvailableOnce } from './shared.js';
 
 /**
  * Asks for beats and logs whatever comes back — the same treatment for a
@@ -59,7 +59,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const beatInfoServer = new BeatInfoServer(peer.config.deviceId, peer.registry);

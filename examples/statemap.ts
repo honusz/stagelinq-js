@@ -27,7 +27,7 @@
 import { Peer } from '../src/peer.js';
 import { StateMapConnection, StateMapServer, parseStateValue } from '../src/services/statemap/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
+import { closeIgnoredAcceptedConnections, describeConnection, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer, onServiceAvailableOnce } from './shared.js';
 
 // A representative slice of Player_States.txt: enough to get a hit
 // regardless of which deck(s) a given peer has loaded, without
@@ -116,7 +116,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const stateMapServer = new StateMapServer(peer.config.deviceId, peer.registry);

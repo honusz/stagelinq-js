@@ -9,29 +9,45 @@ below), so version bumps are more descriptive than contractual for now.
 
 ### Added
 
-- `Peer` gains `PeerOptions.ignoredSoftware`, a set of `softwareName` values
-  (e.g. `'OfflineAnalyzer'`) to refuse to engage with symmetrically — never
-  dialed, regardless of `shouldDialPeer`, and any Directory connection an
-  ignored peer opens to us is closed once identified. Fires a new
-  `peerIgnored` event (`reason: 'dial' | 'accept'`) either way. Replaces the
-  hardcoded, example-only `KNOWN_NON_DIRECTORY_SOFTWARE` list that used to
-  live in `examples/shared.ts` and only ever gated dialing out.
-- `examples/config.ts`'s new `loadIgnoredSoftware()` parses
-  `STAGELINQ_IGNORE_PEER_SOFTWARE` (comma-separated) into the set every
-  example now passes as `ignoredSoftware`; `examples/shared.ts`'s
-  `logIgnoredSoftware()` prints a one-line startup reminder of it.
-  `examples/directory.ts` additionally logs each live `peerIgnored` event,
-  since demonstrating Directory mechanics is that script's purpose.
+- `DirectoryConnection` gains an explicit dial/accept role: the dialing
+  side sends its self-introduction once, right after connecting, and never
+  reacts to anything that arrives afterward by announcing services of its
+  own; only the accepted side ever replies — matching confirmed
+  real-hardware behavior (see `docs/PROTOCOL.md`, "There is no
+  request/response pair"). `DirectoryConnection`/`DirectoryServer` also
+  gain an optional `isPeerKnown` predicate, checked only on the accepted
+  side, that refuses to reply to (and closes) a connection from a deviceId
+  it doesn't recognize. `Peer` wires this automatically to its own
+  Discovery-known peer table, so an accepted Directory connection is never
+  replied to until its peer has actually announced itself via Discovery —
+  confirmed against real hardware that an unrecognized dialer gets no
+  reply at all, just a dropped connection (see `docs/PROTOCOL.md`, "Peer
+  refuses to reply to a dialer it doesn't know").
+- `examples/config.ts`'s `loadIgnoredSoftware()` parses
+  `STAGELINQ_IGNORE_PEER_SOFTWARE` (comma-separated `softwareName` values,
+  e.g. `OfflineAnalyzer`) for `examples/shared.ts`'s new
+  `makeShouldDialPeer()`/`closeIgnoredAcceptedConnections()`, which every
+  example composes onto `shouldDialPeer`/its accepted-connection handling
+  to symmetrically skip engaging with a given software's peers — a
+  debugging aid for these example scripts, not real protocol behavior, so
+  it lives purely at this layer rather than as a `Peer` option. Replaces
+  the hardcoded, inert `KNOWN_NON_DIRECTORY_SOFTWARE` list `examples/shared.ts`
+  used to have.
+- `example:directory` demonstrates dialing an accepted-in peer back to
+  learn its services, since accepting its connection alone never reveals
+  them — real protocol behavior (a peer's services can only ever be
+  learned by being the one who dials it), not a gap in this library.
 
-### Known gaps
+### Removed
 
-- The accept-side half of `ignoredSoftware` can only check a peer once we
-  already know it via Discovery — one that dials in before we've seen its
-  Discovery announcement is let through unchecked rather than held back.
-  Properly closing this means not replying to an accepted Directory
-  connection at all until the peer is Discovery-known, which is a real
-  change to `DirectoryConnection`'s protocol behavior, not just `Peer`
-  orchestration — tracked separately.
+- `Peer.warmupMs` (the fixed delay before dialing a newly-discovered peer).
+  A peer is now dialed immediately on discovery; one whose Directory
+  service hasn't settled in yet, or whose Discovery announcement we
+  haven't received, gets refused rather than waited for (see `isPeerKnown`
+  above) and is retried automatically on its next Discovery announcement,
+  through the existing failed-dial-is-treated-as-peer-leaving pipeline —
+  the grace period `warmupMs` approximated turns out to fall out of that
+  retry loop for free, without an artificial guessed delay.
 
 ## [0.2.0] - 2026-07-24
 

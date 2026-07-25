@@ -2,20 +2,69 @@
 import type { DeviceId } from '../src/core/device-id.js';
 import type { DiscoveryPeer } from '../src/core/discovery.js';
 import type { DirectoryConnection } from '../src/services/directory/index.js';
-import type { Peer } from '../src/peer.js';
+import { defaultShouldDialPeer, type Peer } from '../src/peer.js';
 
 /**
  * Prints a one-line startup reminder of `ignoredSoftware`, if non-empty —
- * everything these scripts do with that list beyond configuring
- * `Peer({ ignoredSoftware })` (see `examples/config.ts`'s `loadIgnoredSoftware`).
- * `examples/directory.ts` additionally logs each live `peerIgnored` event as
- * it happens, since demonstrating Directory mechanics is that script's whole
+ * everything these scripts do with that list beyond composing it into
+ * `shouldDialPeer`/`closeIgnoredAcceptedConnections` below (see
+ * `examples/config.ts`'s `loadIgnoredSoftware`).
+ * `examples/directory.ts` additionally logs each live rejection as it
+ * happens, since demonstrating Directory mechanics is that script's whole
  * point; every other example just needs this reminder that not all peers
  * seen on the network are being engaged with.
  */
 export function logIgnoredSoftware(ignoredSoftware: ReadonlySet<string>): void {
   if (ignoredSoftware.size === 0) return;
   console.log(`Blocking connections from: ${[...ignoredSoftware].join(', ')} (see STAGELINQ_IGNORE_PEER_SOFTWARE in examples/config.ts)`);
+}
+
+/**
+ * Composes `ignoredSoftware` on top of `defaultShouldDialPeer` for
+ * `new Peer({ shouldDialPeer: makeShouldDialPeer(ignoredSoftware) })`.
+ * Lives here rather than in `src/peer.ts` on purpose: refusing to engage
+ * with a peer by *software name* isn't real protocol behavior (see
+ * `Peer`'s class doc) — it's purely an example-level debugging aid for
+ * ignoring noisy/uninteresting devices (e.g. `OfflineAnalyzer`) while
+ * working on these scripts.
+ */
+export function makeShouldDialPeer(ignoredSoftware: ReadonlySet<string>): (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean {
+  return (peer, ourDeviceId) => {
+    if (ignoredSoftware.has(peer.softwareName)) return false;
+    return defaultShouldDialPeer(peer, ourDeviceId);
+  };
+}
+
+/**
+ * The accept-side half of `ignoredSoftware`: closes an accepted Directory
+ * connection once its peer is identified (via whichever of `service`/
+ * `request` reveals its deviceId first — either can be first depending on
+ * which side speaks, see `DirectoryConnection`'s class doc) as one of
+ * `ignoredSoftware`. Mirrors `makeShouldDialPeer` above so the same list
+ * blocks a peer symmetrically, regardless of which side happens to open
+ * the TCP connection. A no-op wire-up if `ignoredSoftware` is empty.
+ *
+ * Note this only ever runs for a peer `directoryServer` actually replied
+ * to in the first place — one Discovery hasn't told us about yet is
+ * already closed without a reply by `Peer`'s own `isPeerKnown` gate (see
+ * `docs/PROTOCOL.md`), so there's nothing here left to additionally block
+ * for those.
+ */
+export function closeIgnoredAcceptedConnections(peer: Peer, ignoredSoftware: ReadonlySet<string>): void {
+  if (ignoredSoftware.size === 0) return;
+  peer.directoryServer.on('connection', (connection) => {
+    let identified = false;
+    const identify = (deviceId: DeviceId): void => {
+      if (identified) return;
+      identified = true;
+      const knownPeer = peer.getKnownPeer(deviceId);
+      if (knownPeer && ignoredSoftware.has(knownPeer.softwareName)) {
+        connection.close();
+      }
+    };
+    connection.on('service', (service) => identify(service.deviceId));
+    connection.on('request', (deviceId) => identify(deviceId));
+  });
 }
 
 /**
@@ -105,7 +154,7 @@ export function logFoundPeer(peer: DiscoveryPeer, willDial: boolean): void {
     // its services are then only reachable via accepting that connection,
     // never via this side; see DirectoryConnection's class doc) or a peer
     // on ignoredSoftware being skipped outright — this log line doesn't
-    // distinguish which; listen for Peer's own peerIgnored event for that.
+    // distinguish which.
     console.log('  (not dialing this peer — see shouldDialPeer/ignoredSoftware)');
   }
 }

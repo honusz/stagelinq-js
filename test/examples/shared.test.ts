@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DeviceId } from '../../src/core/device-id.js';
 import type { DiscoveryPeer } from '../../src/core/discovery.js';
 import type { DirectoryConnection } from '../../src/services/directory/index.js';
-import { Peer } from '../../src/peer.js';
-import { onServiceAvailableOnce } from '../../examples/shared.js';
+import { defaultShouldDialPeer, Peer } from '../../src/peer.js';
+import { closeIgnoredAcceptedConnections, makeShouldDialPeer, onServiceAvailableOnce } from '../../examples/shared.js';
 
 /** Exposes the protected `emit` so these tests can simulate `serviceAvailable` bursts and reconnects without real Discovery/TCP. */
 class TestablePeer extends Peer {
@@ -81,5 +81,108 @@ describe('onServiceAvailableOnce', () => {
     });
 
     expect(calls.length).toBe(0);
+  });
+});
+
+describe('makeShouldDialPeer', () => {
+  it('defers to defaultShouldDialPeer for a peer not on the ignored list', () => {
+    const ourId = DeviceId.random('low');
+    const peer = { ...fakeDiscoveryPeer(), deviceId: DeviceId.random('high'), softwareName: 'JP13' };
+    const shouldDial = makeShouldDialPeer(new Set());
+    expect(shouldDial(peer, ourId)).toBe(defaultShouldDialPeer(peer, ourId));
+  });
+
+  it('refuses to dial a peer on the ignored list, even when the DeviceId convention says to', () => {
+    const ourId = DeviceId.random('low');
+    const peer = { ...fakeDiscoveryPeer(), deviceId: DeviceId.random('high'), softwareName: 'OfflineAnalyzer' };
+    expect(defaultShouldDialPeer(peer, ourId)).toBe(true); // sanity check: convention alone would dial
+
+    const shouldDial = makeShouldDialPeer(new Set(['OfflineAnalyzer']));
+    expect(shouldDial(peer, ourId)).toBe(false);
+  });
+});
+
+describe('closeIgnoredAcceptedConnections', () => {
+  /** Minimal fake standing in for `Peer.directoryServer` — just enough surface for the function under test to wire a 'connection' listener onto. */
+  function fakeDirectoryServer(): { on: Peer['directoryServer']['on']; fire: (connection: DirectoryConnection) => void } {
+    let listener: ((connection: DirectoryConnection) => void) | undefined;
+    return {
+      on: ((_event: string, l: (connection: DirectoryConnection) => void) => {
+        listener = l;
+      }) as Peer['directoryServer']['on'],
+      fire: (connection) => listener?.(connection),
+    };
+  }
+
+  /** Minimal fake standing in for an accepted DirectoryConnection — captures the 'request' listener the function under test attaches, and whether close() was called. */
+  function fakeAcceptedConnection(): { connection: DirectoryConnection; fireRequest: (deviceId: DeviceId) => void; wasClosed: () => boolean } {
+    let requestListener: ((deviceId: DeviceId) => void) | undefined;
+    let closed = false;
+    const connection = {
+      on: (event: string, l: (arg: unknown) => void) => {
+        if (event === 'request') requestListener = l as (deviceId: DeviceId) => void;
+      },
+      close: () => {
+        closed = true;
+      },
+    } as unknown as DirectoryConnection;
+    return {
+      connection,
+      fireRequest: (deviceId) => requestListener?.(deviceId),
+      wasClosed: () => closed,
+    };
+  }
+
+  it('does nothing when ignoredSoftware is empty', () => {
+    const { on, fire } = fakeDirectoryServer();
+    const peer = { directoryServer: { on }, getKnownPeer: () => undefined } as unknown as Peer;
+    closeIgnoredAcceptedConnections(peer, new Set());
+
+    const { connection, fireRequest, wasClosed } = fakeAcceptedConnection();
+    fire(connection);
+    fireRequest(DeviceId.random());
+
+    expect(wasClosed()).toBe(false);
+  });
+
+  it('closes an accepted connection once identified as ignored software', () => {
+    const { on, fire } = fakeDirectoryServer();
+    const knownPeer = fakeDiscoveryPeer();
+    const peer = { directoryServer: { on }, getKnownPeer: () => knownPeer } as unknown as Peer;
+    closeIgnoredAcceptedConnections(peer, new Set([knownPeer.softwareName]));
+
+    const { connection, fireRequest, wasClosed } = fakeAcceptedConnection();
+    fire(connection);
+    fireRequest(knownPeer.deviceId);
+
+    expect(wasClosed()).toBe(true);
+  });
+
+  it('leaves an accepted connection open when its identified peer is not on the ignored list', () => {
+    const { on, fire } = fakeDirectoryServer();
+    const knownPeer = fakeDiscoveryPeer();
+    const peer = { directoryServer: { on }, getKnownPeer: () => knownPeer } as unknown as Peer;
+    closeIgnoredAcceptedConnections(peer, new Set(['SomethingElse']));
+
+    const { connection, fireRequest, wasClosed } = fakeAcceptedConnection();
+    fire(connection);
+    fireRequest(knownPeer.deviceId);
+
+    expect(wasClosed()).toBe(false);
+  });
+
+  it('leaves an accepted connection open when the peer is not known via Discovery at all', () => {
+    // Matches Peer's own isPeerKnown gate already having refused to reply
+    // to (and closed) a genuinely unknown peer before this ever runs — see
+    // closeIgnoredAcceptedConnections' own doc comment.
+    const { on, fire } = fakeDirectoryServer();
+    const peer = { directoryServer: { on }, getKnownPeer: () => undefined } as unknown as Peer;
+    closeIgnoredAcceptedConnections(peer, new Set(['OfflineAnalyzer']));
+
+    const { connection, fireRequest, wasClosed } = fakeAcceptedConnection();
+    fire(connection);
+    fireRequest(DeviceId.random());
+
+    expect(wasClosed()).toBe(false);
   });
 });

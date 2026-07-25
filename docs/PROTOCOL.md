@@ -40,17 +40,24 @@ started (dialed 9.4s after we first heard it) worked normally. That pointed
 at "wait for mutual Discovery visibility" as the whole fix. The second
 capture ruled that out as the *complete* picture: dialing a different
 late-joining peer a full 2.0 seconds after its first broadcast — respecting
-`Peer`'s `warmupMs` — got the identical RST. Across four attempts total,
-only one succeeded, with no fixed delay distinguishing the successful
-attempt from the failed ones.
+`Peer`'s then-existing `warmupMs` delay — got the identical RST. Across
+four attempts total, only one succeeded, with no fixed delay distinguishing
+the successful attempt from the failed ones.
 
 Reading: a peer's Directory service can take a variable, not-reliably-bounded
 amount of time to settle in after joining the network, plausibly however
 long its own boot/warmup sequence takes — not something a fixed delay
 before dialing can guarantee past, however long that delay is set to.
-`Peer` (see `src/peer.ts`) still applies `warmupMs` before dialing (it
-doesn't hurt, and covers the mutual-visibility case cheaply), but that
-alone doesn't guarantee a dial succeeds.
+`Peer` used to apply a fixed `warmupMs` delay before dialing on the theory
+that it covered the mutual-visibility case cheaply, but per the two
+captures above it never actually guaranteed a dial would succeed — and per
+"Peer refuses to reply to a dialer it doesn't know" below, mutual
+visibility is now enforced for real (on the *accept* side, where it
+actually matters) rather than approximated with a guessed delay on the
+dial side. `warmupMs` was removed entirely; `Peer` dials a newly-discovered
+peer immediately, and lets the ordinary failed-dial-is-treated-as-
+peer-leaving retry loop (below) absorb however long a peer's own boot
+sequence actually takes, for exactly as many attempts as it takes.
 
 ## A failed or dropped dial isn't retried directly — it's treated as the peer leaving
 
@@ -77,12 +84,12 @@ connection that fails or drops is treated exactly like the peer sending a
 graceful `DISCOVERER_EXIT_` — unregistered from `registry`, forgotten from
 `knownPeers`, `peerLeft` emitted (see `forgetPeer` in `src/peer.ts`). The
 only thing that ever dials it again is the peer's own next Discovery
-announcement, handled by the *ordinary* new-peer pipeline (the usual
-`warmupMs` grace period, then `shouldDialPeer`) — not a special "redial"
-code path. Real devices keep broadcasting Discovery roughly once a second
-regardless of any TCP connection state, so this isn't a slower path in
-practice: it's the same information a dedicated retry loop would have had
-to poll for anyway, arriving on its own.
+announcement, handled by the *ordinary* new-peer pipeline (immediately,
+then `shouldDialPeer`) — not a special "redial" code path. Real devices
+keep broadcasting Discovery roughly once a second regardless of any TCP
+connection state, so this isn't a slower path in practice: it's the same
+information a dedicated retry loop would have had to poll for anyway,
+arriving on its own.
 
 This also fixes two things the retry loop never addressed. First, a peer
 that vanishes for good without ever sending `DISCOVERER_EXIT_` (unplugged,
@@ -128,13 +135,50 @@ Confirmed against real SC6000-to-SC6000 traffic (see
 doc comment for the full derivation). The practical, load-bearing
 consequence: **a peer's services can only ever be learned by being the one
 who dials them.** Accepting their connection is not sufficient, no matter
-how long it's kept open — a real dialer never follows up with its own list.
+how long it's kept open — a real dialer never follows up with its own list,
+and `DirectoryConnection` matches that: the dialing side (`role: 'dial'`)
+sends its self-intro exactly once, right after connecting, and never
+reacts to anything that arrives afterward by announcing anything of its
+own — only the accepted side (`role: 'accept'`) ever replies. (An earlier
+version of this library had both sides reply symmetrically, so two
+instances of it talking to each other would each learn the other's
+services regardless of who dialed — never real protocol behavior, just an
+artifact of that symmetry. `example:directory` demonstrates the actual way
+to learn a dialed-in peer's services: dial it back, the same as any other
+peer.)
 
 This is also why `DirectoryConnection` needs a debounce
-(`announceDebounceMs`): since a reply and a fresh ask are the exact same
-frame shape, two symmetric peers (this library talking to another instance
-of itself) would otherwise volley genuine replies back and forth forever,
-each one looking like a fresh ask to the other.
+(`announceDebounceMs`) on the accepted side: since a reply and a fresh ask
+are the exact same frame shape, a peer (or application code) that calls
+`requestServices()` more than once in quick succession would otherwise get
+a fresh `announceServices()` reply each time.
+
+## Peer refuses to reply to a dialer it doesn't know
+
+Confirmed against real hardware (`SLJS_sc6k-no_announce_example.pcapng`,
+captured with `example:statemap`'s own Discovery announce call commented
+out): a device given a bare self-introduction by a dialer it has never
+heard announce itself via Discovery doesn't reply at all — it just sends
+an immediate FIN, followed by RSTs to anything sent after. Confirmed
+deterministic across all 8 dial attempts in a 23-second capture, not a
+one-off race — unlike the "resets a dial for a while, unpredictably"
+behavior above (which resolves itself once a peer's own Directory service
+finishes settling in), this is a durable refusal tied to Discovery state
+specifically, not timing.
+
+`DirectoryConnection`'s `isPeerKnown` (checked only on the accepted side)
+matches this: an incoming self-intro from a deviceId `isPeerKnown` says no
+to gets the connection closed immediately, with no reply — never learning
+anything about it, never registering it. `Peer` wires this to `deviceId
+=> this.knownPeers.has(deviceId.toUuid())` — the exact same table
+`getKnownPeer` reads, populated purely by Discovery sightings (see
+`handleDiscoveredPeer` in `src/peer.ts`). A peer that dials in before
+we've heard its own Discovery announcement is refused outright rather than
+let through unchecked, closing the small accept-side race an earlier
+version of this library had here. Left `undefined` (the default on a bare
+`DirectoryConnection`/`DirectoryServer`), every self-intro gets a reply
+regardless of Discovery state — the gate is opt-in, and `Peer` is the only
+thing in this codebase that turns it on.
 
 ## Per-service connect handshake
 

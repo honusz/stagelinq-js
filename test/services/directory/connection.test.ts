@@ -158,11 +158,6 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const pingerId = DeviceId.random();
     const zeroId = DeviceId.fromBuffer(Buffer.alloc(16));
 
-    // The server's accepted connection also auto-sends its own
-    // ServicesRequest as soon as it's constructed (see class doc: no
-    // client/server split), so `raw` may see that frame too — find the
-    // timeAlive reply specifically rather than assuming it's the first
-    // (or only) frame received.
     const replyPromise = new Promise<Extract<DirectoryMessage, { kind: 'timeAlive' }>>((resolve) => {
       raw.on('frame', (message) => {
         if (message.kind === 'timeAlive') resolve(message);
@@ -184,7 +179,15 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     raw.destroy();
   });
 
-  it('behaves identically regardless of which side dialed — both sides learn the other\'s services', async () => {
+  it('lets the dialer learn the acceptor\'s services, but never the reverse on the same connection', async () => {
+    // Confirmed real-hardware behavior (docs/PROTOCOL.md, "There is no
+    // request/response pair"): a peer's services can only ever be learned
+    // by being the one who dials them. This used to not hold for two
+    // instances of this library talking to each other, purely because the
+    // accepted side used to also proactively self-introduce on
+    // construction — never real protocol behavior, just an artifact of
+    // that (see the class doc). `example:directory` demonstrates the
+    // actual way to learn a dialer-in peer's services: dial it back.
     const serverDeviceId = DeviceId.random();
     const clientDeviceId = DeviceId.random();
 
@@ -203,14 +206,86 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     const accepted = await acceptedPromise;
     connections.push(accepted);
 
-    // Neither side had to call requestServices()/announceServices()
-    // manually, and the server's side learns the client's services the
-    // same way the client learns the server's — no special-casing either
-    // direction.
-    await Promise.all([waitForServices(client, 'FileTransfer'), waitForServices(accepted, 'BeatInfo')]);
-
+    // The dialer learns the acceptor's services, same as ever.
+    await waitForServices(client, 'FileTransfer');
     expect(client.services.get('FileTransfer')?.port).toBe(999);
-    expect(accepted.services.get('BeatInfo')?.port).toBe(111);
+
+    // The acceptor never learns the dialer's services just by accepting —
+    // give it a beat to make sure nothing ever arrives.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(accepted.services.size).toBe(0);
+  });
+
+  it('closes an accepted connection without replying when isPeerKnown says no', async () => {
+    // Matches confirmed real-hardware behavior: a dialer not yet known via
+    // Discovery gets no reply at all, just a dropped connection (see the
+    // no-Discovery-announce capture referenced on DirectoryConnection's
+    // constructor doc, and docs/PROTOCOL.md).
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const server = new DirectoryServer(
+      serverDeviceId,
+      registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }),
+      undefined,
+      () => false,
+    );
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId);
+    connections.push(client);
+    const accepted = await acceptedPromise;
+
+    const serviceEvents: unknown[] = [];
+    const requestEvents: unknown[] = [];
+    client.on('service', (s) => serviceEvents.push(s));
+    client.on('request', (id) => requestEvents.push(id));
+
+    await waitForEvent<void>(client, 'close');
+
+    expect(serviceEvents.length).toBe(0);
+    expect(requestEvents.length).toBe(0);
+    expect(client.services.size).toBe(0);
+    void accepted; // already closed by the server side; nothing further to assert on it
+  });
+
+  it('replies normally to an accepted connection when isPeerKnown says yes', async () => {
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const server = new DirectoryServer(
+      serverDeviceId,
+      registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }),
+      undefined,
+      () => true,
+    );
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const acceptedPromise = waitForEvent<DirectoryConnection>(server, 'connection');
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId);
+    connections.push(client);
+    connections.push(await acceptedPromise);
+
+    await waitForServices(client, 'StateMap');
+    expect(client.services.get('StateMap')?.port).toBe(1);
+  });
+
+  it('defaults to replying regardless of Discovery state when isPeerKnown is not supplied', async () => {
+    // The gate is opt-in — DirectoryServer/DirectoryConnection built
+    // without isPeerKnown (e.g. every other test in this file) behave
+    // exactly as before this gate existed.
+    const serverDeviceId = DeviceId.random();
+    const clientDeviceId = DeviceId.random();
+    const server = new DirectoryServer(serverDeviceId, registryWith(serverDeviceId, { serviceName: 'StateMap', port: 1 }));
+    servers.push(server);
+    const port = await server.listen(0);
+
+    const client = await DirectoryConnection.connect('127.0.0.1', port, clientDeviceId);
+    connections.push(client);
+
+    await waitForServices(client, 'StateMap');
+    expect(client.services.get('StateMap')?.port).toBe(1);
   });
 
   it('handles multiple independent client connections to one server', async () => {
@@ -291,15 +366,17 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
       if (message.kind === 'request') requestFramesFromServer++;
     });
 
-    // The server's own construction-time auto-request already counts as one.
+    // The accepted side no longer proactively self-introduces on
+    // construction (only the dialing side does — see DirectoryConnection's
+    // class doc), so nothing has been sent yet.
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(requestFramesFromServer).toBe(1);
+    expect(requestFramesFromServer).toBe(0);
 
     // A genuine first ask (lastAnnouncedAt is still -Infinity) gets a real
     // reply — the echo request-shaped frame, counted here too.
     raw.send(encodeDirectoryRequest(peerDeviceId));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(requestFramesFromServer).toBe(2);
+    expect(requestFramesFromServer).toBe(1);
 
     // A second request-shaped frame, well within the debounce window,
     // does not get a fresh reply — this is exactly the shape a peer's own
@@ -307,14 +384,14 @@ describe('DirectoryConnection / DirectoryServer (real TCP over loopback)', () =>
     // against.
     raw.send(encodeDirectoryRequest(peerDeviceId));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(requestFramesFromServer).toBe(2);
+    expect(requestFramesFromServer).toBe(1);
 
     // Once the debounce window has fully elapsed, a new request is
     // treated as genuine again.
     await new Promise((resolve) => setTimeout(resolve, debounceMs));
     raw.send(encodeDirectoryRequest(peerDeviceId));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(requestFramesFromServer).toBe(3);
+    expect(requestFramesFromServer).toBe(2);
 
     raw.destroy();
   });

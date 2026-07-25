@@ -43,7 +43,7 @@ import { Peer } from '../src/peer.js';
 import { createFileTransferPicker } from './filetransfer-shared.js';
 import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { logFoundPeer, logIgnoredSoftware } from './shared.js';
+import { closeIgnoredAcceptedConnections, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer } from './shared.js';
 
 /** Why `browse()` stopped: "q" ends the whole session, ".." at the root backs out to the peer picker instead. */
 type BrowseOutcome = 'quit' | 'backToPicker';
@@ -142,7 +142,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);

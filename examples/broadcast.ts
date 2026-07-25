@@ -22,7 +22,7 @@
 import { Peer } from '../src/peer.js';
 import { BroadcastConnection, BroadcastServer } from '../src/services/broadcast/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
+import { closeIgnoredAcceptedConnections, describeConnection, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer, onServiceAvailableOnce } from './shared.js';
 
 /**
  * Logs every update on a Broadcast connection — same treatment regardless
@@ -50,7 +50,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const broadcastServer = new BroadcastServer(peer.config.deviceId, peer.registry);

@@ -26,7 +26,7 @@
 import { Peer } from '../src/peer.js';
 import { TimeSyncConnection, TimeSyncServer } from '../src/services/timesync/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
+import { closeIgnoredAcceptedConnections, describeConnection, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer, onServiceAvailableOnce } from './shared.js';
 
 /** Matches the ~125ms ping interval observed in real TimeCode captures — see docs/PROTOCOL.md ("TimeSync ping/pong"). */
 const PING_INTERVAL_MS = 125;
@@ -74,7 +74,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const timeSyncServer = new TimeSyncServer(peer.config.deviceId, peer.registry);

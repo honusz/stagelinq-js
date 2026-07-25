@@ -85,7 +85,7 @@ import { Peer } from '../src/peer.js';
 import { buildSourcePath, createFileTransferPicker, downloadAllChunks, resolveSourceName, scriptArgs } from './filetransfer-shared.js';
 import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { logFoundPeer, logIgnoredSoftware } from './shared.js';
+import { closeIgnoredAcceptedConnections, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer } from './shared.js';
 
 function requireTargetPath(): string {
   const value = scriptArgs()[0];
@@ -196,7 +196,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
   console.log(`Target subpath: ${targetSubPath}${sourceSelector ? ` (source: ${sourceSelector})` : ''}`);
 

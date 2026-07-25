@@ -5,6 +5,7 @@ import { Peer } from '../src/peer.js';
 import { DeviceId } from '../src/core/device-id.js';
 import { ConnectionType } from '../src/core/constants.js';
 import { encodeDiscoveryFrame } from '../src/core/discovery.js';
+import { encodeDirectoryRequest } from '../src/services/directory/codec.js';
 import { StateMapServer, type StateMapConnection } from '../src/services/statemap/index.js';
 
 function waitForEvent<T>(
@@ -50,7 +51,6 @@ describe('Peer', () => {
 
   function makePeer(port: number, otherPort: number, options: ConstructorParameters<typeof Peer>[0]): Peer {
     const peer = new Peer({
-      warmupMs: 50,
       discoveryOptions: discoveryOptionsFor(port, otherPort),
       ...options,
     });
@@ -120,65 +120,6 @@ describe('Peer', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(directoryConnected).toBe(false);
-  });
-
-  it('never dials a peer on ignoredSoftware, even if shouldDialPeer/the DeviceId convention would otherwise', async () => {
-    const a = testConfig('a');
-    const b = testConfig('b');
-    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
-
-    // lower would normally dial higher per the convention — ignoredSoftware should override that.
-    const dialer = makePeer(52151, 52152, { config: lower, ignoredSoftware: new Set([higher.softwareName]) });
-    const acceptor = makePeer(52152, 52151, { config: higher });
-
-    const dialerFound = waitForEvent<{ willDial: boolean }>(dialer, 'peerFound');
-    const dialerIgnored = waitForEvent<{ peer: { deviceId: DeviceId }; reason: string }>(dialer, 'peerIgnored');
-    let directoryConnected = false;
-    dialer.on('directoryConnected', () => {
-      directoryConnected = true;
-    });
-
-    await acceptor.start();
-    await dialer.start();
-
-    const [found, ignored] = await Promise.all([dialerFound, dialerIgnored]);
-    expect(found.willDial).toBe(false);
-    expect(ignored.reason).toBe('dial');
-    expect(ignored.peer.deviceId.equals(higher.deviceId)).toBe(true);
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(directoryConnected).toBe(false);
-  });
-
-  it('closes an accepted Directory connection once its peer is identified as ignoredSoftware', async () => {
-    const a = testConfig('a');
-    const b = testConfig('b');
-    const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
-
-    const dialer = makePeer(52161, 52162, { config: lower });
-    // higher accepts lower's dial (per the convention) but ignores its
-    // software. A long warmupMs here keeps the acceptor's *own* dial-side
-    // ignoredSoftware check (handleWarmedPeer) from also firing during this
-    // test — knownPeers is populated immediately on Discovery regardless of
-    // warmupMs, so the accept-side check still runs and can be observed in
-    // isolation, rather than racing the dial-side one for the same peer.
-    const acceptor = makePeer(52162, 52161, {
-      config: higher,
-      warmupMs: 10_000,
-      ignoredSoftware: new Set([lower.softwareName]),
-    });
-
-    const acceptorIgnored = waitForEvent<{ peer: { deviceId: DeviceId }; reason: string }>(acceptor, 'peerIgnored');
-    const acceptedConnection = waitForEvent<{ on(event: 'close', listener: () => void): unknown }>(acceptor.directoryServer, 'connection');
-
-    await acceptor.start();
-    await dialer.start();
-
-    const [ignored, connection] = await Promise.all([acceptorIgnored, acceptedConnection]);
-    expect(ignored.reason).toBe('accept');
-    expect(ignored.peer.deviceId.equals(lower.deviceId)).toBe(true);
-
-    await waitForEvent<void>(connection, 'close');
   });
 
   it('fires peerLeft and removes the peer from the registry once it announces it is leaving', async () => {
@@ -296,7 +237,6 @@ describe('Peer', () => {
     const dialer = makePeer(52081, 52082, {
       config: testConfig('dialer'),
       shouldDialPeer: () => true,
-      warmupMs: 10,
     });
 
     const dialErrors: unknown[] = [];
@@ -344,7 +284,6 @@ describe('Peer', () => {
     const dialer = makePeer(52111, 52112, {
       config: testConfig('dialer'),
       shouldDialPeer: () => true,
-      warmupMs: 10,
       dialTimeoutMs: 30,
     });
 
@@ -369,26 +308,28 @@ describe('Peer', () => {
     const elapsed = Date.now() - sentAt;
 
     expect((error as NodeJS.ErrnoException).code).toBe('ETIMEDOUT');
-    // warmupMs (10) + dialTimeoutMs (30), with some slack — would otherwise
-    // hang for however long the (stubbed-away) OS connect timeout took.
+    // dialTimeoutMs (30), with some slack — would otherwise hang for
+    // however long the (stubbed-away) OS connect timeout took.
     expect(elapsed).toBeLessThan(500);
 
     await new Promise<void>((resolve) => raw.close(() => resolve()));
   });
 
-  it('reconnects via Discovery re-announcement after a dropped connection, through the same warmupMs as any new peer', async () => {
+  it('reconnects via Discovery re-announcement after a dropped connection, with no artificial delay', async () => {
     // Confirmed against real hardware (docs/PROTOCOL.md): recovering a
     // dropped connection isn't Peer retrying it directly anymore — a drop
     // is treated exactly like the peer leaving (peerLeft), and the peer's
     // own next Discovery announcement (which real devices keep sending
-    // regardless of any TCP connection state) drives an ordinary new dial,
-    // through the same warmupMs grace period as any freshly-discovered peer.
+    // regardless of any TCP connection state) drives an ordinary new dial —
+    // immediately, same as any freshly-discovered peer (no more warmupMs
+    // grace period; see Peer's class doc for why that turned out to be
+    // redundant with this same retry loop).
     const a = testConfig('a');
     const b = testConfig('b');
     const [lower, higher] = DeviceId.compare(a.deviceId, b.deviceId) < 0 ? [a, b] : [b, a];
 
-    const dialer = makePeer(52121, 52122, { config: lower, warmupMs: 100 });
-    const acceptor = makePeer(52122, 52121, { config: higher, warmupMs: 100 });
+    const dialer = makePeer(52121, 52122, { config: lower });
+    const acceptor = makePeer(52122, 52121, { config: higher });
 
     const firstConnected = waitForEvent<{ directory: { close(): void } }>(dialer, 'directoryConnected');
     await acceptor.start();
@@ -398,17 +339,13 @@ describe('Peer', () => {
     const peerLeftPromise = waitForEvent<{ deviceId: DeviceId }>(dialer, 'peerLeft');
     const secondConnectedPromise = waitForEvent<{ peer: { deviceId: DeviceId } }>(dialer, 'directoryConnected');
 
-    const droppedAt = Date.now();
     firstDirectory.close(); // simulate the connection just dropping, not a graceful Discovery exit
 
     const left = await peerLeftPromise;
     expect(left.deviceId.equals(higher.deviceId)).toBe(true);
 
     const second = await secondConnectedPromise;
-    const elapsed = Date.now() - droppedAt;
-
     expect(second.peer.deviceId.equals(higher.deviceId)).toBe(true);
-    expect(elapsed).toBeGreaterThanOrEqual(90); // the ordinary warmupMs grace period, not some faster internal retry path
   });
 
   it('does not double-emit peerLeft if a forgotten peer\'s own connection close arrives afterward', async () => {
@@ -474,7 +411,6 @@ describe('Peer', () => {
     const dialer = makePeer(52141, 52142, {
       config: testConfig('dialer'),
       shouldDialPeer: () => true,
-      warmupMs: 10,
     });
 
     const directoryConnectedEvents: unknown[] = [];
@@ -493,8 +429,8 @@ describe('Peer', () => {
     });
     raw.send(announce, 52141, '127.0.0.1');
 
-    // warmupMs (10) has elapsed and the connect is now in flight (delayed
-    // 80ms by the stub above) — send the exit before it resolves.
+    // The dial fires immediately on discovery and is now in flight
+    // (delayed 80ms by the stub above) — send the exit before it resolves.
     await new Promise((resolve) => setTimeout(resolve, 40));
     const peerLeftPromise = waitForEvent<unknown>(dialer, 'peerLeft');
     const exit = encodeDiscoveryFrame({
@@ -518,26 +454,21 @@ describe('Peer', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('applies the same warmupMs delay to a peer discovered well after start() has already resolved', async () => {
-    // Confirmed against real hardware (see docs/PROTOCOL.md, "A peer must
-    // have heard our Discovery announcement before it accepts a dial"):
-    // dialing a peer within milliseconds of first hearing it — as used to
-    // happen for anything discovered after Peer.start() had returned — got
-    // the connection reset, since there'd been no chance for our own
-    // announcement to reach it yet. This guards against that regressing:
-    // a peer discovered long after start() must still wait warmupMs.
+  it('fires peerFound immediately for a peer discovered well after start() has already resolved', async () => {
+    // A peer joining the network long after start() — a genuine late
+    // joiner, not part of the initial startup batch — gets no special
+    // treatment: peerFound fires as soon as its Discovery announcement
+    // arrives, same as any other peer (see Peer's class doc: there's no
+    // more warmupMs grace period to apply).
     const dialerConfig = testConfig('dialer');
     const latePeerId = DeviceId.random();
 
     const dialer = makePeer(52071, 52072, {
       config: dialerConfig,
-      warmupMs: 100,
-      shouldDialPeer: () => false, // only timing of peerFound matters here
+      shouldDialPeer: () => false, // only that peerFound fires at all matters here
     });
 
     await dialer.start();
-    // Well past warmupMs, so this peer is discovered nowhere near the
-    // initial startup batch — simulating a genuine late joiner.
     await new Promise((resolve) => setTimeout(resolve, 300));
 
     const peerFoundPromise = waitForEvent<{ peer: { deviceId: DeviceId } }>(dialer, 'peerFound');
@@ -551,16 +482,39 @@ describe('Peer', () => {
       softwareVersion: '0.0.0',
       servicePort: 12345,
     });
-    const sentAt = Date.now();
     raw.send(frame, 52071, '127.0.0.1');
 
     const found = await peerFoundPromise;
-    const elapsed = Date.now() - sentAt;
-
     expect(found.peer.deviceId.equals(latePeerId)).toBe(true);
-    expect(elapsed).toBeGreaterThanOrEqual(90); // allow a little slack under the 100ms warmupMs
 
     await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it('closes an accepted Directory connection immediately from a peer not yet known via Discovery', async () => {
+    // The other, real half of what warmupMs used to approximate: real
+    // hardware doesn't reply to a dialer it hasn't heard announce itself —
+    // it just drops the connection (see docs/PROTOCOL.md, and
+    // DirectoryConnection's constructor doc for the isPeerKnown gate this
+    // wires in). Simulated here with a bare TCP connection standing in for
+    // "a peer whose Discovery announcement we haven't received yet" — a
+    // real Peer never has a DirectoryConnection without a DiscoveryPeer
+    // behind it, so this reaches directly for the server's listening port.
+    const acceptor = makePeer(52171, 52172, { config: testConfig('acceptor') });
+    await acceptor.start();
+    const port = acceptor.registry.get(acceptor.config.deviceId, 'Directory')?.port;
+    expect(typeof port).toBe('number');
+
+    const socket = net.connect(port as number, '127.0.0.1');
+    const closed = new Promise<void>((resolve) => socket.on('close', () => resolve()));
+    await new Promise<void>((resolve) => socket.on('connect', () => resolve()));
+
+    // Mirrors a real dialer's bare self-introduction frame — a well-formed
+    // ServicesRequest for a deviceId this Peer has never heard of via
+    // Discovery.
+    const strangerId = DeviceId.random();
+    socket.write(encodeDirectoryRequest(strangerId));
+
+    await closed; // no reply ever arrives; the connection is simply dropped
   });
 
   it('throws if addServer is called after start()', async () => {

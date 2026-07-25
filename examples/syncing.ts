@@ -24,7 +24,7 @@
 import { Peer } from '../src/peer.js';
 import { SyncingConnection, SyncingServer } from '../src/services/syncing/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { describeConnection, logFoundPeer, logIgnoredSoftware, onServiceAvailableOnce } from './shared.js';
+import { closeIgnoredAcceptedConnections, describeConnection, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer, onServiceAvailableOnce } from './shared.js';
 
 /**
  * Logs everything that happens on a Syncing connection — the same
@@ -64,7 +64,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const ignoredSoftware = loadIgnoredSoftware();
   logIgnoredSoftware(ignoredSoftware);
-  const peer = new Peer({ config, ignoredSoftware });
+  const peer = new Peer({ config, shouldDialPeer: makeShouldDialPeer(ignoredSoftware) });
+  closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
   const syncingServer = new SyncingServer(peer.config.deviceId, peer.registry);

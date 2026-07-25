@@ -60,17 +60,6 @@ export interface PeerOptions {
   /** Defaults to a fresh `ServiceRegistry`. Pass an existing one if something outside `Peer` also needs to read/write it. */
   registry?: ServiceRegistry;
   /**
-   * How long to wait after discovering a peer before dialing it (per
-   * `shouldDialPeer`), so it's had a chance to hear our own announcement
-   * first — confirmed against real hardware that a peer which hasn't yet
-   * seen us via Discovery resets a Directory dial rather than replying to
-   * it (see `docs/PROTOCOL.md`). Applies to every peer, not just ones seen
-   * right at startup: a peer that joins the network long after `start()`
-   * has returned gets the exact same grace period as one seen in the
-   * first batch. Default 2000ms.
-   */
-  warmupMs?: number;
-  /**
    * How long a single dial attempt's TCP connect is allowed to take before
    * it's treated as a failure — see `FrameConnection.connect`'s doc
    * comment. Without this, dialing a port nothing is listening on anymore
@@ -89,29 +78,9 @@ export interface PeerOptions {
    * or a peer that dials out to everyone regardless of the convention.
    * Peers we don't dial are still reachable the normal way: whatever
    * `Server`s are registered via `addServer`/`directoryServer` still accept
-   * their inbound connections exactly as before. Note `ignoredSoftware`
-   * (below) is checked first and takes priority — an ignored peer's
-   * `softwareName` means this is never even called for it.
+   * their inbound connections exactly as before.
    */
   shouldDialPeer?: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
-  /**
-   * Software names (`DiscoveryPeer.softwareName`, e.g. `'OfflineAnalyzer'`)
-   * to refuse to engage with at all, symmetrically — unlike `shouldDialPeer`
-   * (which only ever gates *dialing out*, and is purely about dial-order
-   * routing, not trust), a peer on this list is skipped on both sides:
-   * never dialed (regardless of what `shouldDialPeer` would otherwise say),
-   * and any Directory connection it opens to us instead gets closed once
-   * we've identified it as one of these. Fires `peerIgnored` either way.
-   * Defaults to an empty set (nothing ignored).
-   *
-   * The accept-side check can only run once we already know the peer via
-   * Discovery (`getKnownPeer`) — a peer that dials in before we've ever
-   * seen its Discovery announcement is let through unchecked rather than
-   * held back, a small acknowledged race (see the backlog: not replying to
-   * an accepted connection until the peer is Discovery-known would close
-   * this properly).
-   */
-  ignoredSoftware?: ReadonlySet<string>;
   /**
    * Passed through to the internal `Discovery` instance, minus the fields
    * `Peer` fills in itself (`deviceId`/`deviceName`/`softwareName`/
@@ -137,8 +106,8 @@ interface PeerEvents extends EventMap {
    * tell those apart or retry the latter itself (see `docs/PROTOCOL.md`) —
    * either way, we don't currently know this peer's services, and the only
    * way back is a fresh Discovery sighting, which arrives as an ordinary
-   * `peerFound` (subject to the usual `warmupMs`/`shouldDialPeer`) once the
-   * peer next announces itself, whether or not it ever actually left.
+   * `peerFound` (subject to `shouldDialPeer`) once the peer next announces
+   * itself, whether or not it ever actually left.
    */
   peerLeft: [DiscoveryPeer];
   /**
@@ -158,16 +127,6 @@ interface PeerEvents extends EventMap {
    * comment) — `Peer` doesn't retry this itself.
    */
   dialError: [{ peer: DiscoveryPeer; error: Error }];
-  /**
-   * We refused to engage with a peer on account of `PeerOptions.ignoredSoftware`
-   * matching its `softwareName` — `'dial'` means we skipped dialing it
-   * (still followed by a `peerFound` with `willDial: false`, same as any
-   * other reason we didn't dial); `'accept'` means it opened a Directory
-   * connection to us and we closed it once identified. See
-   * `ignoredSoftware`'s doc comment for the accept-side race this can't
-   * currently close.
-   */
-  peerIgnored: [{ peer: DiscoveryPeer; reason: 'dial' | 'accept' }];
   /** Infrastructure-level errors not attributable to a specific peer (Discovery's socket, a registered server, ...). */
   error: [Error];
 }
@@ -187,35 +146,40 @@ interface PeerEvents extends EventMap {
  * sequencing `listen()` across every registered server before Discovery
  * ever advertises us (getting this order wrong means a peer that dials us
  * the instant it hears our announcement could see an empty service list),
- * the discovered-peer warmup/dedup/exit bookkeeping, the dial-vs-accept
- * decision per peer (`shouldDialPeer`), the `ignoredSoftware` list applied
- * symmetrically on both the dial and accept sides, and keeping each dialed
- * peer's Directory connection open for its `serviceAvailable` events to keep
- * arriving. Deliberately does NOT own retrying a connection that failed or
- * dropped: that's treated exactly like the peer leaving (see `peerLeft`'s
- * doc comment and `docs/PROTOCOL.md`) rather than a separate mechanism —
- * reconnection is just the ordinary new-peer pipeline, driven entirely by
- * whatever Discovery announces next. Also NOT owned: the actual protocol
+ * the discovered-peer dedup/exit bookkeeping, the dial-vs-accept decision
+ * per peer (`shouldDialPeer`), gating accepted Directory connections to
+ * peers we actually know via Discovery (wired straight into
+ * `directoryServer`'s `isPeerKnown` — see `DirectoryConnection`'s class
+ * doc, and `docs/PROTOCOL.md` for the real-hardware behavior this
+ * matches), and keeping each dialed peer's Directory connection open for
+ * its `serviceAvailable` events to keep arriving. Deliberately does NOT
+ * own retrying a connection that failed or dropped: that's treated
+ * exactly like the peer leaving (see `peerLeft`'s doc comment and
+ * `docs/PROTOCOL.md`) rather than a separate mechanism — reconnection is
+ * just the ordinary new-peer pipeline, driven entirely by whatever
+ * Discovery announces next. Also NOT owned: the actual protocol
  * interaction with a peer's service once you have its address/port (that's
  * `StateMapConnection.connect()`, `BeatInfoConnection.connect()`, ... —
  * genuinely service-specific, not something to genericize), and process
  * lifecycle (SIGINT/SIGTERM are the application's call, not `Peer`'s).
+ * Also NOT owned: refusing to engage with a peer by *software name* — that
+ * was briefly a `Peer`-level `ignoredSoftware` option, but it isn't real
+ * protocol behavior, so it now lives purely in `examples/shared.ts` as a
+ * demonstration, composed on top of `shouldDialPeer` and
+ * `directoryServer`'s own `connection` event instead.
  */
 export class Peer extends TypedEventEmitter<PeerEvents> {
   readonly config: StageLinqConfig;
   readonly registry: ServiceRegistry;
   readonly directoryServer: DirectoryServer;
 
-  private readonly warmupMs: number;
   private readonly dialTimeoutMs: number;
   private readonly shouldDialPeer: (peer: DiscoveryPeer, ourDeviceId: DeviceId) => boolean;
-  private readonly ignoredSoftware: ReadonlySet<string>;
   private readonly discoveryOptions: PeerOptions['discoveryOptions'];
   private readonly extraServers: PeerServiceServer[] = [];
   private readonly directoryConnectionsList = new Map<string, DirectoryConnection>();
   private readonly seen = new Set<string>();
   private readonly knownPeers = new Map<string, DiscoveryPeer>();
-  private readonly warmupTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private started = false;
   private stopped = false;
   private _discovery: Discovery | undefined;
@@ -224,12 +188,16 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     super();
     this.config = options.config;
     this.registry = options.registry ?? new ServiceRegistry();
-    this.warmupMs = options.warmupMs ?? 2000;
     this.dialTimeoutMs = options.dialTimeoutMs ?? 5000;
     this.shouldDialPeer = options.shouldDialPeer ?? defaultShouldDialPeer;
-    this.ignoredSoftware = options.ignoredSoftware ?? new Set();
     this.discoveryOptions = options.discoveryOptions;
-    this.directoryServer = new DirectoryServer(this.config.deviceId, this.registry);
+    // isPeerKnown: only reply to an accepted Directory connection once
+    // we've actually seen this peer via Discovery — confirmed against real
+    // hardware that a dialer we haven't heard announce itself gets no
+    // reply at all (see DirectoryConnection's class doc, docs/PROTOCOL.md).
+    this.directoryServer = new DirectoryServer(this.config.deviceId, this.registry, undefined, (deviceId) =>
+      this.knownPeers.has(deviceId.toUuid()),
+    );
   }
 
   /** Every Directory connection we've dialed out and kept open. Mainly for inspection/debugging — `stop()` already closes these. */
@@ -277,10 +245,7 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
    * Starts every registered server (Directory first, then whatever was
    * passed to `addServer`), then Discovery — in that order, so nothing
    * advertises itself before it's actually able to answer. Resolves as
-   * soon as Discovery is listening and announcing; it doesn't itself wait
-   * out `warmupMs` — every discovered peer gets that same delay applied
-   * individually in `handleDiscoveredPeer`, whether it's seen in the very
-   * first batch or long after `start()` has already returned.
+   * soon as Discovery is listening and announcing.
    */
   async start(): Promise<void> {
     if (this.started) {
@@ -289,7 +254,6 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.started = true;
 
     this.directoryServer.on('error', (error) => this.emit('error', error));
-    this.directoryServer.on('connection', (directory) => this.handleAcceptedDirectory(directory));
     const directoryPort = await this.directoryServer.listen(0);
 
     for (const server of this.extraServers) {
@@ -315,17 +279,13 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
   /**
    * Closes every dialed Directory connection, Discovery, and every
    * registered server (Directory, then whatever was added via
-   * `addServer`). Also cancels any peer's still-pending `warmupMs` timer
-   * — without this, a peer discovered just before `stop()` could still
-   * dial out afterward, opening a connection nothing is left to close. A
-   * no-op if `start()` was never called (or failed before completing), or
-   * if `stop()` was already called — nothing left to close in either case.
+   * `addServer`). A no-op if `start()` was never called (or failed before
+   * completing), or if `stop()` was already called — nothing left to
+   * close in either case.
    */
   async stop(): Promise<void> {
     if (!this.started || this.stopped) return;
     this.stopped = true;
-    for (const timer of this.warmupTimers.values()) clearTimeout(timer);
-    this.warmupTimers.clear();
     for (const directory of this.directoryConnectionsList.values()) directory.close();
     this.directoryConnectionsList.clear();
     if (this._discovery) await this._discovery.close();
@@ -333,6 +293,12 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     for (const server of this.extraServers) await server.close();
   }
 
+  /**
+   * Decides what to do with a freshly-(re)discovered peer: records it in
+   * `knownPeers` (which also feeds `directoryServer`'s `isPeerKnown` gate
+   * — see the constructor), then, for one genuinely new to `seen`, decides
+   * whether to dial it via `shouldDialPeer` and emits `peerFound`.
+   */
   private handleDiscoveredPeer(peer: DiscoveryPeer): void {
     const key = peer.deviceId.toUuid();
 
@@ -341,9 +307,9 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
       return;
     }
 
-    // Kept up to date regardless of `seen`/the warmup timer below (which
-    // only fires once, to drive dialing) — getKnownPeer() should always
-    // reflect whoever's currently on the network.
+    // Kept up to date regardless of `seen` below (which only matters once,
+    // to drive dialing) — getKnownPeer()/isPeerKnown should always reflect
+    // whoever's currently on the network.
     this.knownPeers.set(key, peer);
 
     // Already tracking this peer and haven't forgotten it (see
@@ -354,19 +320,9 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     if (this.seen.has(key)) return;
     this.seen.add(key);
 
-    // Every peer gets the same warmupMs grace period before we dial it,
-    // regardless of when it was discovered — confirmed against real
-    // hardware that a peer which hasn't yet seen our own Discovery
-    // announcement resets a Directory dial rather than replying to it
-    // (see docs/PROTOCOL.md). A peer already known when start() was
-    // called and one that joins the network an hour later (or is being
-    // dialed again after forgetPeer ran for it) are treated identically
-    // here.
-    const timer = setTimeout(() => {
-      this.warmupTimers.delete(key);
-      this.handleWarmedPeer(peer);
-    }, this.warmupMs);
-    this.warmupTimers.set(key, timer);
+    const willDial = this.shouldDialPeer(peer, this.config.deviceId);
+    this.emit('peerFound', { peer, willDial });
+    if (willDial) void this.dialPeer(peer);
   }
 
   /**
@@ -374,10 +330,10 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
    * (an explicit `DISCOVERER_EXIT_`) or a dialed connection to it simply
    * failed or dropped (see `peerLeft`'s doc comment for why these are
    * treated identically). Unregisters it from `registry`, clears it from
-   * `knownPeers`/`seen`, cancels any still-pending `warmupMs` timer, closes
-   * its `DirectoryConnection` if one is open, and emits `peerLeft`. A
-   * peer's own re-announcement is the only thing that ever undoes this —
-   * see the class doc; there's no separate retry mechanism.
+   * `knownPeers`/`seen`, closes its `DirectoryConnection` if one is open,
+   * and emits `peerLeft`. A peer's own re-announcement is the only thing
+   * that ever undoes this — see the class doc; there's no separate retry
+   * mechanism.
    *
    * Idempotent: a no-op if `peer` isn't currently tracked (`seen`). This
    * matters because a connection's own `close` event can still arrive
@@ -394,53 +350,11 @@ export class Peer extends TypedEventEmitter<PeerEvents> {
     this.seen.delete(key);
     this.knownPeers.delete(key);
 
-    const warmupTimer = this.warmupTimers.get(key);
-    if (warmupTimer) {
-      clearTimeout(warmupTimer);
-      this.warmupTimers.delete(key);
-    }
-
     const directory = this.directoryConnectionsList.get(key);
     this.directoryConnectionsList.delete(key);
     directory?.close();
 
     this.emit('peerLeft', peer);
-  }
-
-  private handleWarmedPeer(peer: DiscoveryPeer): void {
-    if (this.ignoredSoftware.has(peer.softwareName)) {
-      this.emit('peerFound', { peer, willDial: false });
-      this.emit('peerIgnored', { peer, reason: 'dial' });
-      return;
-    }
-    const willDial = this.shouldDialPeer(peer, this.config.deviceId);
-    this.emit('peerFound', { peer, willDial });
-    if (willDial) void this.dialPeer(peer);
-  }
-
-  /**
-   * Identifies an accepted Directory connection's peer (via whichever of
-   * `service`/`request` reveals its deviceId first — either can be first
-   * depending on which side speaks first, see `DirectoryConnection`'s class
-   * doc) and closes it if that peer's `softwareName` is on `ignoredSoftware`.
-   * A peer we haven't seen via Discovery yet (`getKnownPeer` returns
-   * `undefined`) is let through unchecked rather than held back — see
-   * `ignoredSoftware`'s doc comment on `PeerOptions` for that race.
-   */
-  private handleAcceptedDirectory(directory: DirectoryConnection): void {
-    let identified = false;
-    const identify = (deviceId: DeviceId): void => {
-      if (identified) return;
-      identified = true;
-      const knownPeer = this.getKnownPeer(deviceId);
-      if (!knownPeer) return;
-      if (this.ignoredSoftware.has(knownPeer.softwareName)) {
-        this.emit('peerIgnored', { peer: knownPeer, reason: 'accept' });
-        directory.close();
-      }
-    };
-    directory.on('service', (service) => identify(service.deviceId));
-    directory.on('request', (deviceId) => identify(deviceId));
   }
 
   /**
