@@ -33,10 +33,6 @@ below), so version bumps are more descriptive than contractual for now.
   it lives purely at this layer rather than as a `Peer` option. Replaces
   the hardcoded, inert `KNOWN_NON_DIRECTORY_SOFTWARE` list `examples/shared.ts`
   used to have.
-- `example:directory` demonstrates dialing an accepted-in peer back to
-  learn its services, since accepting its connection alone never reveals
-  them — real protocol behavior (a peer's services can only ever be
-  learned by being the one who dials it), not a gap in this library.
 
 ### Removed
 

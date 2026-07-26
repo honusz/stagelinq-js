@@ -143,9 +143,7 @@ own — only the accepted side (`role: 'accept'`) ever replies. (An earlier
 version of this library had both sides reply symmetrically, so two
 instances of it talking to each other would each learn the other's
 services regardless of who dialed — never real protocol behavior, just an
-artifact of that symmetry. `example:directory` demonstrates the actual way
-to learn a dialed-in peer's services: dial it back, the same as any other
-peer.)
+artifact of that symmetry.)
 
 This is also why `DirectoryConnection` needs a debounce
 (`announceDebounceMs`) on the accepted side: since a reply and a fresh ask
@@ -179,6 +177,38 @@ version of this library had here. Left `undefined` (the default on a bare
 `DirectoryConnection`/`DirectoryServer`), every self-intro gets a reply
 regardless of Discovery state — the gate is opt-in, and `Peer` is the only
 thing in this codebase that turns it on.
+
+The race this closes — a peer dialing in before we've heard its Discovery
+announcement — is self-healing, confirmed against real hardware
+(`SLJS_sc6k-Directory_dial_in_no_service_response.pcapng`): the first dial
+attempt gets refused with no reply, the peer redials roughly a second later
+(its own normal announce cadence), and by then we've heard its Discovery
+broadcast — the second attempt gets a full reply and the connection just
+stays open and healthy from there (confirmed periodic TimeAlive traffic
+both directions for the rest of the capture, no further drops). One
+refused attempt at startup, not a recurring problem.
+
+## A second simultaneous Directory connection to an already-connected peer gets the existing one reset
+
+Confirmed against real hardware (`SLJS_sc6k-Directory_weirdness.pcapng`): a
+peer that already has an open Directory connection to us (one it dialed)
+resets *that* connection within milliseconds of us opening a second,
+separate Directory connection back to it — then redials on its own normal
+cadence, and the cycle repeats indefinitely for as long as the second
+connection keeps getting opened. An earlier version of `example:directory`
+tried dialing an accepted-in peer back specifically to learn its services
+this way; pulling that back out (no other code changed) was confirmed to
+eliminate the loop entirely — the same peers settled into stable,
+long-lived connections once it was removed
+(`SLJS_sc6k-Directory_dial_in_no_service_response.pcapng`).
+
+Reading: real devices appear to maintain at most one Directory relationship
+per peer, in whichever single direction the `DeviceId` convention already
+decided. An application that wants a dial-in peer's services has to get
+them some other way than opening a second connection back to that same
+peer while the first is still open — e.g. accept that a dial-in-only peer's
+services just aren't learnable from this side, which matches "a peer's
+services can only ever be learned by being the one who dials them" above.
 
 ## Per-service connect handshake
 
