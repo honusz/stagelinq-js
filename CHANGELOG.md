@@ -45,6 +45,15 @@ below), so version bumps are more descriptive than contractual for now.
   the grace period `warmupMs` approximated turns out to fall out of that
   retry loop for free, without an artificial guessed delay.
 
+### Fixed
+
+- `filetransfer-browse`/`-watch`/`-download`'s peer picker no longer labels
+  candidates "already connected" vs. "not yet connected" — selecting either
+  kind produces the exact same result (a connection and a root directory
+  listing), so the distinction was implementation detail, not something
+  meaningful to choose between. Both label paths now go through the same
+  `describePeer()` formatting.
+
 ## [0.2.0] - 2026-07-24
 
 ### Added

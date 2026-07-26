@@ -222,7 +222,7 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
 
   function addConnectedCandidate(deviceId: DeviceId, connection: FileTransferConnection): void {
     const key = deviceId.toUuid();
-    candidates.set(key, { key, label: `${describePeer(peer, deviceId)} — already connected`, deviceId, kind: 'connected', connection });
+    candidates.set(key, { key, label: describePeer(peer, deviceId), deviceId, kind: 'connected', connection });
     // A 'connected' candidate's own connection is what should decide when
     // it disappears from here, not peerLeft (see that handler below) — its
     // health is independent of whatever's happening on a separate
@@ -272,7 +272,7 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
     if (candidates.has(key)) return; // already an accepted connection, or already listed
     candidates.set(key, {
       key,
-      label: `${discoveredPeer.deviceName} (${key}) — ${discoveredPeer.softwareName} ${discoveredPeer.softwareVersion}, not yet connected`,
+      label: describePeer(peer, discoveredPeer.deviceId),
       deviceId: discoveredPeer.deviceId,
       kind: 'discovered',
       discoveredPeer,
