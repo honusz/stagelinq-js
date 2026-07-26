@@ -53,6 +53,21 @@ below), so version bumps are more descriptive than contractual for now.
   listing), so the distinction was implementation detail, not something
   meaningful to choose between. Both label paths now go through the same
   `describePeer()` formatting.
+- `createFileTransferPicker`'s first `pick()` call now waits `settleMs`
+  (default 1500ms) before printing anything, instead of prompting
+  instantly and near-guaranteeing an empty list — peers show up fast
+  enough that this short, fixed wait covers it. Later `pick()` calls (e.g.
+  re-picking after browsing one peer) don't wait, since the candidate list
+  is already live by then.
+
+### Changed
+
+- `filetransfer-browse` no longer logs accepted connections or their
+  `RequestList`/`RequestStat` traffic — this example never acts as a
+  source, so per-request logging there was noise about a role it doesn't
+  play. Same for `peerFound`: every arrival that matters (a
+  FileTransfer-capable peer) already surfaces through the picker's own
+  list.
 
 ## [0.2.0] - 2026-07-24
 

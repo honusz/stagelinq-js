@@ -158,11 +158,15 @@ export interface FileTransferPicker {
   /**
    * Prints every FileTransfer-capable peer known so far — both already
    * *connected* (accepted inbound) and merely *discovered* (learned via
-   * Directory, not yet dialed) — and prompts for a selection. "r"
-   * reprints the list (more peers may have shown up since), "q" returns
-   * `undefined` rather than forcing the process to exit (matches every
-   * other example here: quitting is a `Ctrl+C` away, not something this
-   * helper decides on a caller's behalf). Picking an already-connected
+   * Directory, not yet dialed) — and prompts for a selection. The very
+   * first call waits `settleMs` (see `createFileTransferPicker`) before
+   * printing anything, so the list isn't near-certainly empty the instant
+   * it's shown — subsequent calls (e.g. re-picking after browsing one
+   * peer) print immediately, since the candidate list is already live by
+   * then. "r" reprints the list (more peers may have shown up since), "q"
+   * returns `undefined` rather than forcing the process to exit (matches
+   * every other example here: quitting is a `Ctrl+C` away, not something
+   * this helper decides on a caller's behalf). Picking an already-connected
    * candidate returns it immediately; picking a merely-discovered one
    * dials it first — dialing is deferred until a candidate is actually
    * chosen, not done eagerly for every peer that might show up. Calling
@@ -212,13 +216,22 @@ export interface FileTransferPicker {
  * regardless of dial direction, so this hasn't been seen to matter — but a
  * device that somehow dials in over FileTransfer while never once being
  * seen via Discovery's UDP broadcast would never appear here at all.
+ *
+ * `settleMs` (default 1500) is how long the very first `pick()` call waits
+ * before printing anything at all — without it, the prompt lands the
+ * instant this process starts, well before Discovery/Directory have had a
+ * chance to find anyone, so the first thing a user sees is always an empty
+ * list. In practice peers show up fast enough that this short, fixed wait
+ * covers it; later `pick()` calls (see that function's own doc comment)
+ * never wait, since the candidate list is already live by then.
  */
-export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTransferServer): FileTransferPicker {
+export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTransferServer, settleMs = 1500): FileTransferPicker {
   const candidates = new Map<string, FileTransferCandidate>();
   // Accepted connections whose deviceId Discovery hasn't confirmed yet —
   // see this function's doc comment for why these are held back rather
   // than listed immediately.
   const pendingAccepted = new Map<string, FileTransferConnection>();
+  let hasWaitedToSettle = false;
 
   function addConnectedCandidate(deviceId: DeviceId, connection: FileTransferConnection): void {
     const key = deviceId.toUuid();
@@ -294,6 +307,10 @@ export function createFileTransferPicker(peer: Peer, fileTransferServer: FileTra
 
   return {
     async pick() {
+      if (!hasWaitedToSettle) {
+        hasWaitedToSettle = true;
+        await new Promise((resolve) => setTimeout(resolve, settleMs));
+      }
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       try {
         for (;;) {

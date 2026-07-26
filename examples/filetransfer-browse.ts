@@ -43,7 +43,7 @@ import { Peer } from '../src/peer.js';
 import { createFileTransferPicker } from './filetransfer-shared.js';
 import { FileTransferServer, type FileTransferConnection } from '../src/services/filetransfer/index.js';
 import { loadConfig, loadIgnoredSoftware } from './config.js';
-import { closeIgnoredAcceptedConnections, logFoundPeer, logIgnoredSoftware, makeShouldDialPeer } from './shared.js';
+import { closeIgnoredAcceptedConnections, logIgnoredSoftware, makeShouldDialPeer } from './shared.js';
 
 /** Why `browse()` stopped: "q" ends the whole session, ".." at the root backs out to the peer picker instead. */
 type BrowseOutcome = 'quit' | 'backToPicker';
@@ -146,17 +146,13 @@ async function main(): Promise<void> {
   closeIgnoredAcceptedConnections(peer, ignoredSoftware);
   console.log(`This peer: ${peer.config.deviceName} (${peer.config.deviceId.toUuid()})`);
 
+  // Doesn't log accepted connections or their RequestList/RequestStat
+  // traffic — this script never acts as a source (see
+  // `FileTransferConnection`'s class doc: it always auto-answers "we have
+  // nothing"), so per-request logging here would just be noise about a
+  // role this example doesn't actually play. `createFileTransferPicker`
+  // still listens on `fileTransferServer` directly for its own bookkeeping.
   const fileTransferServer = new FileTransferServer(peer.config.deviceId, peer.registry);
-  fileTransferServer.on('connection', (connection) => {
-    const label = connection.remoteAddress ?? 'unknown';
-    console.log(`\nAccepted FileTransfer connection from ${label}`);
-    connection.on('requestList', ({ operationId, path }) =>
-      console.log(`  <- [${label}] RequestList(operationId=${operationId}, path=${path}) — auto-answering "we have nothing" (see FileTransferConnection's class doc).`),
-    );
-    connection.on('requestStat', ({ operationId, path }) =>
-      console.log(`  <- [${label}] RequestStat(operationId=${operationId}, path=${path}) — no source role implemented, not answering.`),
-    );
-  });
   fileTransferServer.on('error', (error) => console.error('FileTransferServer error:', error));
   peer.addServer(fileTransferServer);
 
@@ -165,7 +161,11 @@ async function main(): Promise<void> {
   // doc comment.
   const picker = createFileTransferPicker(peer, fileTransferServer);
 
-  peer.on('peerFound', ({ peer: discovered, willDial }) => logFoundPeer(discovered, willDial));
+  // No peerFound logging here — every arrival that matters to this script
+  // (a FileTransfer-capable peer) already shows up in the picker's own
+  // list once it settles in (see createFileTransferPicker). A separate
+  // peerFound log would just be noise about every non-FileTransfer peer
+  // too.
   peer.on('dialError', ({ peer: discovered, error }) => {
     console.error(`  Directory connection to ${discovered.deviceName} failed:`, error.message);
   });
