@@ -1,6 +1,6 @@
 {
   "name": "stagelinq-js",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A zero-dependency, symmetric-peer implementation of the Denon StageLinq protocol for Node.js",
   "type": "module",
   "author": "honusz",

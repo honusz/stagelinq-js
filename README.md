@@ -41,7 +41,7 @@ What cool, new functionality can you accomplish with this library? Here's a shor
 of what we've managed to demonstrate so far:
 - **Browse remote filesystems.** (examples/filetransfer-browse.ts) - Inspired by [@mhite](https://github.com/mhite)'s demonstration, you can traverse a remote source's files and directories via the command line.
 - **Keep downloaded files synced with remote.** (examples/filetransfer-watch.ts) - When a remote player makes changes to a database you've downloaded, it sends a 0x6 DataUpdate message indicating which chunks of the file have changed. This example downloads these chunks, and patches them into the local copy of the file.
-- **Serve your own StateMap states** (*pending*) - If a device attempts to subscribe to a state from you, you can serve 'em up.
+- **Serve your own StateMap states.** (examples/statemap.ts) - If a peer asks you for a state, you can `respond()` with real data or `reject()` it. The example demonstrates accepting connections and answering requests, but rejects every one since it has no real deck state to draw from — wiring in actual state is left to your application.
 
 Have something else in mind? You aren't limited by what we've thought of. The application has freedom to handle responses and craft it's own replies.
 

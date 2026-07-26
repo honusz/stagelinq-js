@@ -107,11 +107,14 @@ export interface LoadIgnoredSoftwareOptions {
 
 /**
  * Parses `STAGELINQ_IGNORE_PEER_SOFTWARE` (comma-separated `softwareName`
- * values, e.g. `"OfflineAnalyzer,JM08"`) into a set for `Peer`'s
- * `ignoredSoftware` option, in the same `override` → `process.env` → `.env`
- * file priority order `loadConfig()` uses for everything it resolves.
- * Unlike `loadConfig()`, there's nothing here to generate or persist across
- * runs — this only ever reads, never writes.
+ * values, e.g. `"OfflineAnalyzer,JM08"`) into a set for `examples/shared.ts`'s
+ * `makeShouldDialPeer()`/`closeIgnoredAcceptedConnections()` — a debugging
+ * aid for these example scripts, not a `Peer` option (see `Peer`'s class doc
+ * for why that behavior doesn't live on `Peer` itself) — in the same
+ * `override` → `process.env` → `.env` file priority order `loadConfig()`
+ * uses for everything it resolves. Unlike `loadConfig()`, there's nothing
+ * here to generate or persist across runs — this only ever reads, never
+ * writes.
  */
 export function loadIgnoredSoftware(options: LoadIgnoredSoftwareOptions = {}): Set<string> {
   const envPath = options.envPath ?? join(process.cwd(), '.env');

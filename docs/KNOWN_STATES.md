@@ -16,10 +16,10 @@
 '/GUI/Decks/Deck/ActiveDeck',
 '/GUI/ViewLayer/LayerB',
 
-/Engine/DeckCount',
-/Engine/Master/MasterTempo'
-/Engine/Sync/Network/SyncType',
-/Engine/Sync/Network/MasterStatus'
+'/Engine/DeckCount',
+'/Engine/Master/MasterTempo',
+'/Engine/Sync/Network/SyncType',
+'/Engine/Sync/Network/MasterStatus',
 
 '/Engine/Deck${deck}/CurrentBPM',
 '/Engine/Deck${deck}/DeckIsMaster',

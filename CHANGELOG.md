@@ -5,7 +5,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't yet follow strict semver guarantees (see the alpha note
 below), so version bumps are more descriptive than contractual for now.
 
-## [Unreleased]
+## [0.3.0] - 2026-07-25
 
 ### Added
 
@@ -34,6 +34,15 @@ below), so version bumps are more descriptive than contractual for now.
   the hardcoded, inert `KNOWN_NON_DIRECTORY_SOFTWARE` list `examples/shared.ts`
   used to have.
 
+### Changed
+
+- `filetransfer-browse` no longer logs accepted connections or their
+  `RequestList`/`RequestStat` traffic — this example never acts as a
+  source, so per-request logging there was noise about a role it doesn't
+  play. Same for `peerFound`: every arrival that matters (a
+  FileTransfer-capable peer) already surfaces through the picker's own
+  list.
+
 ### Removed
 
 - `Peer.warmupMs` (the fixed delay before dialing a newly-discovered peer).
@@ -59,15 +68,6 @@ below), so version bumps are more descriptive than contractual for now.
   enough that this short, fixed wait covers it. Later `pick()` calls (e.g.
   re-picking after browsing one peer) don't wait, since the candidate list
   is already live by then.
-
-### Changed
-
-- `filetransfer-browse` no longer logs accepted connections or their
-  `RequestList`/`RequestStat` traffic — this example never acts as a
-  source, so per-request logging there was noise about a role it doesn't
-  play. Same for `peerFound`: every arrival that matters (a
-  FileTransfer-capable peer) already surfaces through the picker's own
-  list.
 
 ## [0.2.0] - 2026-07-24
 
