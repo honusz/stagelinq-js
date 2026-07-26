@@ -18,9 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # Matches the "engines" field in package.json — this is what
-        # actually exercises that claim instead of just asserting it.
-        node-version: [22, 24]
+        # 22 is the declared floor (see the "engines" field in
+        # package.json for why) and 24 is the other currently-LTS line —
+        # together these actually exercise the >=22.0.0 claim instead of
+        # just asserting it. 26 is the newest release (still "Current",
+        # not LTS until October 2026); it already satisfies >=22.0.0, so
+        # this doesn't change what's promised — it's just forward-compat
+        # coverage, added because a collaborator is running on it.
+        node-version: [22, 24, 26]
     steps:
       - uses: actions/checkout@v6
 
