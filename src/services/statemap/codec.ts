@@ -24,19 +24,6 @@ const StateMapCommand = {
  */
 const NO_VALUE = 0xffffffff;
 
-/**
- * Trailing 4-byte field on a `Request`, in the same slot `NO_VALUE`
- * occupies on a `Response`. A request never carries a value, so this slot
- * is always present but has nothing to encode — except it turns out the
- * value written here isn't inert: a real device silently dropped requests
- * sent with `NO_VALUE` (0xFFFFFFFF) here, and only responded once this was
- * `0x00000000` instead, matching what a known-working StageLinq
- * implementation actually sends. Kept as its own constant (rather than
- * reusing `NO_VALUE`) since the two now have confirmed, different meanings
- * despite sharing a slot.
- */
-const SUBSCRIBE = 0x00000000;
-
 /** Same name this codec expects to see in the connection-opening handshake — see {@link tryDecodeConnectHandshake}. */
 const SERVICE_NAME = 'StateMap';
 
@@ -66,13 +53,25 @@ export function encodeStateMapConnect(deviceId: DeviceId, port: number): Buffer 
     .toBuffer();
 }
 
-/** Requests a peer's current value for `name` (also how you register interest in it). */
-export function encodeStateMapRequest(name: string): Buffer {
+/**
+ * Requests a peer's current value for `name` (also how you register
+ * interest in future updates to it). `minIntervalMs` throttles how often
+ * the peer pushes further updates for this state once subscribed —
+ * confirmed against real hardware (`statemap-minimum_interval.pcapng`):
+ * continuously moving a pitch fader, which normally floods `MasterTempo`
+ * pushes, dropped to roughly one push per second once this was set to
+ * `1000`. See `docs/PROTOCOL.md`'s "StateMap: minimum update interval" for
+ * the full evidence. Defaults to `0` — no minimum, push on every change —
+ * matching this library's previous, unconditional behavior. `NO_VALUE`
+ * (0xFFFFFFFF) is not a valid interval: a real device silently drops a
+ * request carrying it here.
+ */
+export function encodeStateMapRequest(name: string, minIntervalMs = 0): Buffer {
   const body = new ByteWriter()
     .writeAscii(STATEMAP_MAGIC)
     .writeUInt32(StateMapCommand.Request)
     .writeNetworkString(name)
-    .writeUInt32(SUBSCRIBE) // confirmed against a known-working capture — NO_VALUE (0xFFFFFFFF) here appears to be silently ignored/rejected by real devices
+    .writeUInt32(minIntervalMs)
     .toBuffer();
   return new ByteWriter().writeUInt32(body.length).writeBytes(body).toBuffer();
 }

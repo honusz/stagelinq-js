@@ -5,7 +5,10 @@
  * interesting deck/track states the moment Directory reveals a StateMap
  * service, via `serviceAvailable`. No fixed-name polling with a timeout:
  * `serviceAvailable` just fires whenever that particular announcement
- * arrives, whether that's immediately or later.
+ * arrives, whether that's immediately or later. Subscribes with
+ * `MINIMUM_UPDATE_INTERVAL_MS` so something like a pitch fader being moved
+ * continuously doesn't flood the console — see `encodeStateMapRequest`'s
+ * doc comment for the real-hardware evidence behind that throttle.
  *
  *   pnpm example:statemap
  *
@@ -47,7 +50,6 @@ const INTERESTING_STATES = [
   '/Client/Librarian/DevicesController/CurrentDeviceNetworkPath',
   '/Client/Librarian/DevicesController/HasSDCardConnected',
   '/Client/Librarian/DevicesController/HasUsbDeviceConnected',
-  '/Engine/Master/MasterTempo',
   '/Engine/Sync/Network/MasterStatus',
   '/Engine/Sync/Network/SyncType',
   '/Engine/DeckCount',
@@ -65,6 +67,7 @@ const INTERESTING_STATES = [
   ]),
 ];
 
+
 function formatValue(json: string | null): string {
   if (json === null) return '(rejected — peer doesn\'t have this state)';
   const parsed = parseStateValue(json);
@@ -79,6 +82,16 @@ function formatValue(json: string | null): string {
   }
 }
 
+// Confirmed against real hardware (see `encodeStateMapRequest`'s doc
+// comment and `docs/PROTOCOL.md`'s "StateMap: minimum update interval"):
+// a peer rate-limits how often it pushes updates for a subscribed state to
+// roughly once per this many milliseconds. Without it, something like a
+// pitch fader being moved continuously floods far more updates than this
+// example's console output can usefully keep up with.
+// 
+// This can be omitted entirely (or set to 0) to get every update.
+const MINIMUM_UPDATE_INTERVAL_MS = 1000;
+
 /**
  * Subscribes to INTERESTING_STATES and logs whatever comes back — the same
  * treatment for a StateMapConnection regardless of whether we dialed it or
@@ -89,7 +102,10 @@ function formatValue(json: string | null): string {
  * comment for why that matters for an accepted connection specifically.
  */
 function watchStateMap(peer: Peer, stateMap: StateMapConnection): void {
-  console.log(`  Watching ${describeConnection(peer, stateMap)}'s StateMap, subscribing to ${INTERESTING_STATES.length} states...`);
+  console.log(
+    `  Watching ${describeConnection(peer, stateMap)}'s StateMap, subscribing to ${INTERESTING_STATES.length} states ` +
+      `(min ${MINIMUM_UPDATE_INTERVAL_MS}ms between updates)...`,
+  );
 
   stateMap.on('response', ({ name, json }) => {
     console.log(`  <- [${describeConnection(peer, stateMap)}] ${name} = ${formatValue(json)}`);
@@ -105,7 +121,7 @@ function watchStateMap(peer: Peer, stateMap: StateMapConnection): void {
     console.log(`  StateMap connection to ${describeConnection(peer, stateMap)} closed`);
   });
 
-  stateMap.requestAll(INTERESTING_STATES);
+  stateMap.requestAll(INTERESTING_STATES, MINIMUM_UPDATE_INTERVAL_MS);
 }
 
 async function main(): Promise<void> {

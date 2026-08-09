@@ -92,14 +92,21 @@ export class StateMapConnection extends TypedEventEmitter<StateMapConnectionEven
     return this.knownRemoteDeviceId;
   }
 
-  /** Asks the peer for a state's current value — also how you register interest in future updates to it. */
-  request(name: string): void {
-    this.connection.send(encodeStateMapRequest(name));
+  /**
+   * Asks the peer for a state's current value — also how you register
+   * interest in future updates to it. `minIntervalMs` throttles how often
+   * the peer pushes further updates for this state once subscribed
+   * (default `0`: no minimum, push on every change) — see
+   * `encodeStateMapRequest`'s doc comment for the real-hardware evidence
+   * behind this.
+   */
+  request(name: string, minIntervalMs = 0): void {
+    this.connection.send(encodeStateMapRequest(name, minIntervalMs));
   }
 
-  /** Convenience for subscribing to several states at once. */
-  requestAll(names: readonly string[]): void {
-    for (const name of names) this.request(name);
+  /** Convenience for subscribing to several states at once, all with the same `minIntervalMs` (see `request`). */
+  requestAll(names: readonly string[], minIntervalMs = 0): void {
+    for (const name of names) this.request(name, minIntervalMs);
   }
 
   /** Answers a peer's request for a state we own, or pushes an unprompted update for one. */

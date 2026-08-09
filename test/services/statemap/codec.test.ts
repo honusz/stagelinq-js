@@ -16,7 +16,7 @@ import { FrameStream } from '../../../src/core/frame-stream.js';
 // see the codec's doc comments for how the framing was derived from it.
 
 describe('decodeStateMapMessage against real captured traffic', () => {
-  it('decodes a request (subscribe) message, including the trailing NO_VALUE sentinel', () => {
+  it('decodes a request (subscribe) message, ignoring its trailing minIntervalMs field — this real capture used 0xFFFFFFFF, since confirmed to be an invalid interval a real device silently drops rather than something this decoder needs to validate (see docs/PROTOCOL.md, "StateMap: minimum update interval")', () => {
     const hex =
       '0000004a736d6161000007d20000003a002f0045006e00670069006e0065002f004400650063006b0031002f0054007200610063006b002f0054007200610063006b004e0061006d0065ffffffff';
     const message = decodeStateMapMessage(new ByteReader(Buffer.from(hex, 'hex')));
@@ -181,6 +181,20 @@ describe('encodeStateMapRequest / encodeStateMapResponse round-trip', () => {
   it('round-trips a request', () => {
     const reader = new ByteReader(encodeStateMapRequest('/Engine/Deck1/Play'));
     expect(decodeStateMapMessage(reader)).toEqual({ kind: 'request', name: '/Engine/Deck1/Play' });
+  });
+
+  it('defaults minIntervalMs to 0 — no minimum, push on every change, matching prior unconditional behavior', () => {
+    const buffer = encodeStateMapRequest('/Engine/Deck1/Play');
+    expect(buffer.readUInt32BE(buffer.length - 4)).toBe(0);
+  });
+
+  it('encodes an explicit minIntervalMs into the request\'s trailing field — confirmed against real hardware to throttle push frequency (see docs/PROTOCOL.md, "StateMap: minimum update interval")', () => {
+    const buffer = encodeStateMapRequest('/Engine/Deck1/Play', 1000);
+    expect(buffer.readUInt32BE(buffer.length - 4)).toBe(1000);
+    // decodeStateMapMessage doesn't expose this field for a request (only
+    // the encoder writes it, nothing currently reads it back) — still
+    // decodes normally regardless of what's in that slot.
+    expect(decodeStateMapMessage(new ByteReader(buffer))).toEqual({ kind: 'request', name: '/Engine/Deck1/Play' });
   });
 
   it('round-trips a response with a value', () => {

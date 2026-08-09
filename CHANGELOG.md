@@ -5,6 +5,21 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project doesn't yet follow strict semver guarantees (see the alpha note
 below), so version bumps are more descriptive than contractual for now.
 
+## [Unreleased]
+
+### Added
+
+- `StateMapConnection.request()`/`.requestAll()` and `encodeStateMapRequest`
+  gain an optional `minIntervalMs` parameter (default `0`, preserving prior
+  behavior), throttling how often a peer pushes further updates for a
+  subscribed state. Confirmed against real hardware: continuously moving a
+  pitch fader, which normally floods `MasterTempo` pushes, dropped to
+  roughly one push per second once requested with `minIntervalMs: 1000`.
+  Credit to Icedream (`go-stagelinq`) for the original discovery. See
+  `docs/PROTOCOL.md`, "StateMap: minimum update interval." `examples/statemap.ts`
+  now subscribes with a `MINIMUM_UPDATE_INTERVAL_MS` of `1000` so moving a
+  fader doesn't flood its console output.
+
 ## [0.3.0] - 2026-07-25
 
 ### Added

@@ -276,6 +276,42 @@ to something clock-adjacent when forced into the ponger role. Needs a real
 packet capture of this exact exchange (not just this library's decoded
 output) before treating either reading as settled — see backlog.
 
+## StateMap: minimum update interval
+
+A `Request`'s trailing 4-byte field (`src/services/statemap/codec.ts`'s
+`encodeStateMapRequest`) sits in the same slot a `Response`'s `NO_VALUE`
+rejection sentinel occupies, and for a while was treated as effectively
+inert: known to matter only in that `0xFFFFFFFF` here got a request
+silently dropped, while `0x00000000` didn't. It's not inert — it's a real,
+numeric minimum interval in milliseconds between the peer's pushed updates
+for that state, confirmed against real hardware
+(`statemap-minimum_interval.pcapng`).
+
+The capture: a request for `/Engine/Master/MasterTempo`, sent while
+continuously moving a pitch fader on the peer — an action that normally
+floods `MasterTempo` pushes far faster than once a second — with this
+field's trailing 4 bytes set to `0x000003e8` = 1000 decimal. Frame 52's raw
+TCP payload:
+
+```
+00000044736d6161000007d200000034002f0045006e00670069006e0065002f004d0061
+0073007400650072002f004d0061007300740065007200540065006d0070006f000003e8
+```
+
+The resulting pushes arrived at roughly one-second intervals (1.030s,
+0.907s, 1.000s, 1.062s, 0.994s, 0.946s, 1.030s, 1.024s between consecutive
+pushes, across a run with the fader moved on and off), not the flood a
+`0`-interval subscription produces. `0` means no minimum — push on every
+change, this library's previous unconditional behavior — and `0xFFFFFFFF`
+remains confirmed invalid (silently dropped), consistent with the earlier,
+narrower finding.
+
+`encodeStateMapRequest`/`StateMapConnection.request`/`.requestAll` all
+expose this as an optional `minIntervalMs` parameter, defaulting to `0` to
+preserve prior behavior. Credit to Icedream (of the `go-stagelinq` project)
+for the original discovery — confirmed here against this library's own
+capture.
+
 ## Syncing: the master deck's beat/tempo broadcast
 
 Syncing (`src/services/syncing/`) is a dedicated service, first identified
